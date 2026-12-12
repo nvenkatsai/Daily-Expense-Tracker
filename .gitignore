@@ -1,0 +1,21 @@
+# Environment & secrets
+.env
+.env.local
+
+# Local SQLite database & logs
+data/
+*.db
+*.db-shm
+*.db-wal
+debug.log
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+
+# Local clone subfolder if present
+Daily-Expense-Tracker/

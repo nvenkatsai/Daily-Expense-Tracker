@@ -264,6 +264,29 @@ class SquadRoomAppTest(unittest.TestCase):
             if prev_db is not None:
                 os.environ["SQUAD_DB_PATH"] = prev_db
 
+    def test_vercel_entrypoint_and_serverless_tmp_path(self) -> None:
+        from api.index import app as vercel_app
+
+        prev_db = os.environ.pop("SQUAD_DB_PATH", None)
+        prev_vercel = os.environ.get("VERCEL")
+        try:
+            os.environ["VERCEL"] = "1"
+            self.assertEqual(database.get_db_path(), Path("/tmp/squad_room.db"))
+        finally:
+            if prev_vercel is None:
+                os.environ.pop("VERCEL", None)
+            else:
+                os.environ["VERCEL"] = prev_vercel
+            if prev_db is not None:
+                os.environ["SQUAD_DB_PATH"] = prev_db
+
+        with TestClient(vercel_app) as vc:
+            home = vc.get("/")
+            self.assertEqual(home.status_code, 200)
+            self.assertIn("SQUAD", home.text)
+            css = vc.get("/static/styles.css")
+            self.assertEqual(css.status_code, 200)
+
 
 if __name__ == "__main__":
     unittest.main()

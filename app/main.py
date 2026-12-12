@@ -11,8 +11,8 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -128,15 +128,48 @@ class RoomConnectionManager:
 
 
 manager = RoomConnectionManager()
+_initialized_target: str | None = None
+
+
+def ensure_db_initialized() -> None:
+    """Lazily initialize database schema once per configured target."""
+    global _initialized_target
+    mysql_cfg = database.get_mysql_config()
+    target = (
+        f"mysql:{mysql_cfg['host']}:{mysql_cfg['port']}/{mysql_cfg['database']}"
+        if mysql_cfg is not None
+        else f"sqlite:{database.get_db_path()}"
+    )
+    if _initialized_target != target:
+        database.init_db()
+        _initialized_target = target
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    database.init_db()
+    try:
+        ensure_db_initialized()
+    except Exception:
+        # Defer DB error reporting to /api/* endpoints so static HTML still loads.
+        pass
     yield
 
 
 app = FastAPI(title="SquadRoom Daily Expense Tracker", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def db_init_middleware(request: Request, call_next: Any) -> Any:
+    if request.url.path.startswith("/api/") and request.url.path != "/api/health":
+        try:
+            ensure_db_initialized()
+        except Exception as exc:
+            return JSONResponse(
+                status_code=500,
+                content={"detail": f"Database connection failed: {exc}"},
+            )
+    return await call_next(request)
+
 
 if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -149,16 +182,22 @@ async def index() -> FileResponse:
 
 
 @app.get("/api/health")
-async def health() -> dict[str, Any]:
+async def health() -> JSONResponse:
     """Basic health check with live database status."""
-    database.init_db()
-    return {"status": "ok", "database": database.get_db_status()}
+    try:
+        ensure_db_initialized()
+        return JSONResponse({"status": "ok", "database": database.get_db_status()})
+    except Exception as exc:
+        return JSONResponse(
+            status_code=503,
+            content={"status": "error", "detail": f"Database connection failed: {exc}"},
+        )
 
 
 @app.get("/api/rooms")
 async def list_rooms_endpoint() -> dict[str, Any]:
-    """List all rooms stored in the SQLite database."""
-    database.init_db()
+    """List all rooms stored in the database."""
+    ensure_db_initialized()
     return {"rooms": database.list_rooms()}
 
 

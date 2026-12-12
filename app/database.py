@@ -38,9 +38,13 @@ def _load_env() -> None:
 
 
 def get_db_path() -> Path:
-    """Return the configured SQLite path, honoring SQUAD_DB_PATH for tests."""
+    """Return the configured SQLite path, using /tmp on read-only serverless hosts."""
     env_path = os.environ.get("SQUAD_DB_PATH")
-    return Path(env_path) if env_path else DEFAULT_DB_PATH
+    if env_path:
+        return Path(env_path)
+    if os.environ.get("VERCEL") or os.environ.get("AWS_LAMBDA_FUNCTION_NAME") or not os.access(BASE_DIR, os.W_OK):
+        return Path("/tmp/squad_room.db")
+    return DEFAULT_DB_PATH
 
 
 def get_mysql_config() -> dict[str, Any] | None:
@@ -262,7 +266,10 @@ def init_db() -> None:
         return
 
     with get_conn() as session:
-        session.conn.execute("PRAGMA journal_mode = WAL;")
+        try:
+            session.conn.execute("PRAGMA journal_mode = WAL;")
+        except sqlite3.OperationalError:
+            pass
         session.conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS rooms (

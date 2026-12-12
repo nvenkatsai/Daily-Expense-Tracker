@@ -15,6 +15,8 @@
     selectedSplitIds: new Set(),
     ws: null,
     wsReconnectTimer: null,
+    wsFailures: 0,
+    pollTimer: null,
     filters: {
       date_from: "",
       date_to: "",
@@ -300,6 +302,11 @@
       clearTimeout(state.wsReconnectTimer);
       state.wsReconnectTimer = null;
     }
+    if (state.pollTimer) {
+      clearInterval(state.pollTimer);
+      state.pollTimer = null;
+    }
+    state.wsFailures = 0;
     if (state.ws) {
       state.ws.onclose = null;
       state.ws.close();
@@ -323,6 +330,33 @@
     $("wsStatusText").textContent = label;
   }
 
+  function startPollingFallback() {
+    if (state.pollTimer || !state.roomCode) return;
+    setWsPill("live", "AUTO SYNC");
+    state.pollTimer = setInterval(async () => {
+      if (!state.roomCode) return;
+      try {
+        await refreshRoomSnapshot();
+      } catch {
+        // Ignore transient poll error
+      }
+    }, 3000);
+  }
+
+  async function syncAfterMutation(res, event, payload) {
+    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+      return;
+    }
+    if (res && res.snapshot) {
+      if (hasActiveFilters()) {
+        await refreshRoomSnapshot();
+      } else {
+        applySnapshot(res.snapshot);
+      }
+    }
+    handleLiveEvent(event, payload);
+  }
+
   function connectWebSocket() {
     if (!state.roomCode) return;
     if (state.ws) {
@@ -338,6 +372,11 @@
     state.ws = ws;
 
     ws.onopen = () => {
+      state.wsFailures = 0;
+      if (state.pollTimer) {
+        clearInterval(state.pollTimer);
+        state.pollTimer = null;
+      }
       setWsPill("live", "LIVE SYNC");
     };
 
@@ -371,12 +410,16 @@
     };
 
     ws.onclose = () => {
-      setWsPill("offline", "RECONNECTING");
-      if (state.roomCode) {
-        state.wsReconnectTimer = setTimeout(() => {
-          connectWebSocket();
-        }, 2500);
+      state.wsFailures += 1;
+      if (!state.roomCode) return;
+      if (state.wsFailures >= 2) {
+        startPollingFallback();
+        return;
       }
+      setWsPill("offline", "RECONNECTING");
+      state.wsReconnectTimer = setTimeout(() => {
+        connectWebSocket();
+      }, 2000);
     };
 
     ws.onerror = () => {
@@ -534,9 +577,10 @@
       btn.addEventListener("click", async () => {
         const memberId = btn.dataset.memberId;
         try {
-          await apiRequest(`/api/rooms/${encodeURIComponent(state.roomCode)}/members/${memberId}`, {
+          const res = await apiRequest(`/api/rooms/${encodeURIComponent(state.roomCode)}/members/${memberId}`, {
             method: "DELETE",
           });
+          await syncAfterMutation(res, "member_removed", { member: res.removed });
         } catch (err) {
           showToast(err.message, "error");
         }
@@ -668,7 +712,7 @@
         const amt = Number(btn.dataset.amount);
         const title = `Settlement: ${btn.dataset.fromName} → ${btn.dataset.toName}`;
         try {
-          await apiRequest(`/api/rooms/${encodeURIComponent(state.roomCode)}/transactions`, {
+          const res = await apiRequest(`/api/rooms/${encodeURIComponent(state.roomCode)}/transactions`, {
             method: "POST",
             body: JSON.stringify({
               paid_by_member_id: fromId,
@@ -681,6 +725,7 @@
               split_member_ids: [toId],
             }),
           });
+          await syncAfterMutation(res, "tx_added", { transaction: res.transaction });
         } catch (err) {
           showToast(err.message, "error");
         }
@@ -771,9 +816,10 @@
       btn.addEventListener("click", async () => {
         const txId = btn.dataset.txId;
         try {
-          await apiRequest(`/api/rooms/${encodeURIComponent(state.roomCode)}/transactions/${txId}`, {
+          const res = await apiRequest(`/api/rooms/${encodeURIComponent(state.roomCode)}/transactions/${txId}`, {
             method: "DELETE",
           });
+          await syncAfterMutation(res, "tx_deleted", { transaction: res.deleted });
         } catch (err) {
           showToast(err.message, "error");
         }
@@ -868,11 +914,12 @@
       const name = input.value.trim();
       if (!name) return;
       try {
-        await apiRequest(`/api/rooms/${encodeURIComponent(state.roomCode)}/members`, {
+        const res = await apiRequest(`/api/rooms/${encodeURIComponent(state.roomCode)}/members`, {
           method: "POST",
           body: JSON.stringify({ name }),
         });
         input.value = "";
+        await syncAfterMutation(res, "member_added", { member: res.member });
       } catch (err) {
         showToast(err.message, "error");
       }
@@ -963,7 +1010,7 @@
       }
 
       try {
-        await apiRequest(`/api/rooms/${encodeURIComponent(state.roomCode)}/transactions`, {
+        const res = await apiRequest(`/api/rooms/${encodeURIComponent(state.roomCode)}/transactions`, {
           method: "POST",
           body: JSON.stringify(payload),
         });
@@ -976,6 +1023,7 @@
             inp.value = "";
           });
         updateSplitPreviews();
+        await syncAfterMutation(res, "tx_added", { transaction: res.transaction });
       } catch (err) {
         showToast(err.message, "error");
       }

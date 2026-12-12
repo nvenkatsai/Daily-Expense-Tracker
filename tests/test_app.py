@@ -265,6 +265,7 @@ class SquadRoomAppTest(unittest.TestCase):
                 os.environ["SQUAD_DB_PATH"] = prev_db
 
     def test_vercel_entrypoint_and_serverless_tmp_path(self) -> None:
+        # pyrefly: ignore[missing-import]
         from api.index import app as vercel_app
 
         prev_db = os.environ.pop("SQUAD_DB_PATH", None)

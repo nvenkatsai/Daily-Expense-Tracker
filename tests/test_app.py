@@ -256,7 +256,16 @@ class SquadRoomAppTest(unittest.TestCase):
             self.assertEqual(cfg["user"], "squaduser")
             self.assertEqual(cfg["password"], "s3cr3t")
             self.assertEqual(cfg["database"], "room_db")
+
+            os.environ.pop("DATABASE_URL", None)
+            os.environ["MYSQL_URL"] = "mysql://root:pass123@mysql.railway.internal:3306/railway"
+            rcfg = database.get_mysql_config()
+            self.assertIsNotNone(rcfg)
+            assert rcfg is not None
+            self.assertEqual(rcfg["host"], "mysql.railway.internal")
+            self.assertEqual(rcfg["database"], "railway")
         finally:
+            os.environ.pop("MYSQL_URL", None)
             if prev_url is None:
                 os.environ.pop("DATABASE_URL", None)
             else:

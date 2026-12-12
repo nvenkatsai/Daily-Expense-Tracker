@@ -54,26 +54,27 @@ def get_mysql_config() -> dict[str, Any] | None:
     if os.environ.get("SQUAD_DB_PATH"):
         return None
 
-    database_url = (os.environ.get("DATABASE_URL") or "").strip()
-    if database_url.startswith("mysql://") or database_url.startswith("mysql+pymysql://"):
-        parsed = urlparse(database_url)
-        return {
-            "host": parsed.hostname or "127.0.0.1",
-            "port": int(parsed.port or 3306),
-            "user": unquote(parsed.username or "root"),
-            "password": unquote(parsed.password or ""),
-            "database": (parsed.path or "/squad_room").lstrip("/") or "squad_room",
-        }
+    for url_var in ("DATABASE_URL", "MYSQL_URL", "MYSQL_PUBLIC_URL"):
+        database_url = (os.environ.get(url_var) or "").strip()
+        if database_url.startswith("mysql://") or database_url.startswith("mysql+pymysql://"):
+            parsed = urlparse(database_url)
+            return {
+                "host": parsed.hostname or "127.0.0.1",
+                "port": int(parsed.port or 3306),
+                "user": unquote(parsed.username or "root"),
+                "password": unquote(parsed.password or ""),
+                "database": (parsed.path or "/squad_room").lstrip("/") or "squad_room",
+            }
 
     engine = (os.environ.get("DB_ENGINE") or "").strip().lower()
-    mysql_host = (os.environ.get("MYSQL_HOST") or "").strip()
+    mysql_host = (os.environ.get("MYSQL_HOST") or os.environ.get("MYSQLHOST") or "").strip()
     if engine == "mysql" or mysql_host:
         return {
             "host": mysql_host or "127.0.0.1",
-            "port": int(os.environ.get("MYSQL_PORT") or 3306),
-            "user": os.environ.get("MYSQL_USER") or "root",
-            "password": os.environ.get("MYSQL_PASSWORD") or "",
-            "database": os.environ.get("MYSQL_DATABASE") or "squad_room",
+            "port": int(os.environ.get("MYSQL_PORT") or os.environ.get("MYSQLPORT") or 3306),
+            "user": os.environ.get("MYSQL_USER") or os.environ.get("MYSQLUSER") or "root",
+            "password": os.environ.get("MYSQL_PASSWORD") or os.environ.get("MYSQLPASSWORD") or "",
+            "database": os.environ.get("MYSQL_DATABASE") or os.environ.get("MYSQLDATABASE") or "squad_room",
         }
 
     return None

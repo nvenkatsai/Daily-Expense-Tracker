@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import io
+import os
 from collections import defaultdict
 from contextlib import asynccontextmanager
 from datetime import date
@@ -176,6 +177,7 @@ if STATIC_DIR.exists():
 
 
 @app.get("/")
+@app.get("/api/index")
 async def index() -> FileResponse:
     """Serve the single-page tactical room interface."""
     return FileResponse(STATIC_DIR / "index.html")
@@ -444,3 +446,10 @@ async def room_websocket(websocket: WebSocket, code: str, player: str = "") -> N
         await manager.broadcast_room_update(
             room_code, "presence_changed", {"player": left_player, "status": "left"}
         )
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    port = int(os.environ.get("PORT", 8000))
+    uvicorn.run("app.main:app", host="0.0.0.0", port=port)

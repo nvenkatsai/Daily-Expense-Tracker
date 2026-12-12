@@ -294,6 +294,8 @@ class SquadRoomAppTest(unittest.TestCase):
             home = vc.get("/")
             self.assertEqual(home.status_code, 200)
             self.assertIn("SQUAD", home.text)
+            idx_alias = vc.get("/api/index")
+            self.assertEqual(idx_alias.status_code, 200)
             css = vc.get("/static/styles.css")
             self.assertEqual(css.status_code, 200)
 

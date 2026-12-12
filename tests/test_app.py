@@ -1,0 +1,269 @@
+"""End-to-end tests for SquadRoom daily expense tracker and live WebSocket sync."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from app import database
+from app.main import app
+
+
+class SquadRoomAppTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._prev_db = os.environ.get("SQUAD_DB_PATH")
+        os.environ["SQUAD_DB_PATH"] = str(Path(self._tmpdir.name) / "test_room.db")
+        database.init_db()
+        self.client = TestClient(app)
+
+    def tearDown(self) -> None:
+        self.client.close()
+        if self._prev_db is None:
+            os.environ.pop("SQUAD_DB_PATH", None)
+        else:
+            os.environ["SQUAD_DB_PATH"] = self._prev_db
+        self._tmpdir.cleanup()
+
+    def test_room_daily_expenses_splits_settlement_and_csv(self) -> None:
+        # 1. Create a room with Person A, Person B, Person C
+        res = self.client.post(
+            "/api/rooms",
+            json={
+                "name": "Flat 402 Squad",
+                "currency": "₹",
+                "members": ["Person A", "Person B", "Person C"],
+                "code": "FLAT42",
+            },
+        )
+        self.assertEqual(res.status_code, 201)
+        snap = res.json()
+        self.assertEqual(snap["room"]["code"], "FLAT42")
+        self.assertEqual([m["name"] for m in snap["members"]], ["Person A", "Person B", "Person C"])
+
+        members = {m["name"]: m["id"] for m in snap["members"]}
+
+        # 2. Person A spends ₹100.00 split equally among 3 people (tests exact cent rounding)
+        tx1 = self.client.post(
+            "/api/rooms/FLAT42/transactions",
+            json={
+                "paid_by_member_id": members["Person A"],
+                "title": "Milk & Groceries",
+                "amount": 100.00,
+                "tx_date": "2026-12-12",
+                "category": "Groceries",
+                "created_by_name": "Person A",
+            },
+        )
+        self.assertEqual(tx1.status_code, 201)
+        tx1_data = tx1.json()["transaction"]
+        self.assertEqual(sum(s["share_cents"] for s in tx1_data["splits"]), 10000)
+
+        # 3. Person B spends ₹60.00 on 2026-12-11 split only between Person B and Person C
+        tx2 = self.client.post(
+            "/api/rooms/FLAT42/transactions",
+            json={
+                "paid_by_member_id": members["Person B"],
+                "title": "Water Cans",
+                "amount": 60.00,
+                "tx_date": "2026-12-11",
+                "category": "Utilities",
+                "split_member_ids": [members["Person B"], members["Person C"]],
+                "created_by_name": "Person B",
+            },
+        )
+        self.assertEqual(tx2.status_code, 201)
+
+        # 4. Add a 4th person dynamically
+        add_m = self.client.post("/api/rooms/FLAT42/members", json={"name": "Person D"})
+        self.assertEqual(add_m.status_code, 201)
+
+        # 5. Check full snapshot balances & daily report grouping
+        room_res = self.client.get("/api/rooms/FLAT42")
+        self.assertEqual(room_res.status_code, 200)
+        room_snap = room_res.json()
+        self.assertEqual(room_snap["summary"]["total_expense"], 160.0)
+        self.assertEqual(len(room_snap["daily_report"]), 2)
+        self.assertEqual(room_snap["daily_report"][0]["date"], "2026-12-12")
+        self.assertEqual(room_snap["daily_report"][1]["date"], "2026-12-11")
+
+        # Verify balances sum to zero
+        bal_by_name = {b["name"]: b["net_cents"] for b in room_snap["balances"]}
+        self.assertEqual(sum(bal_by_name.values()), 0)
+        # Person A paid 10000, share 3334 -> +6666
+        self.assertEqual(bal_by_name["Person A"], 6666)
+        # Person B paid 6000, share 3333 + 3000 = 6333 -> -333
+        self.assertEqual(bal_by_name["Person B"], -333)
+        # Person C paid 0, share 3333 + 3000 = 6333 -> -6333
+        self.assertEqual(bal_by_name["Person C"], -6333)
+
+        # 6. Execute suggested settlement transfers and verify balances reach 0
+        for transfer in room_snap["settlements"]:
+            s_res = self.client.post(
+                "/api/rooms/FLAT42/transactions",
+                json={
+                    "paid_by_member_id": transfer["from_member_id"],
+                    "title": "Settle up",
+                    "amount": transfer["amount"],
+                    "tx_date": "2026-12-12",
+                    "category": "Settlement",
+                    "tx_type": "settlement",
+                    "split_member_ids": [transfer["to_member_id"]],
+                },
+            )
+            self.assertEqual(s_res.status_code, 201)
+
+        settled_snap = self.client.get("/api/rooms/FLAT42").json()
+        self.assertEqual(settled_snap["settlements"], [])
+        for b in settled_snap["balances"]:
+            self.assertEqual(b["net_cents"], 0)
+
+        # 7. Export CSV report
+        csv_res = self.client.get("/api/rooms/FLAT42/export.csv")
+        self.assertEqual(csv_res.status_code, 200)
+        self.assertIn("Milk & Groceries", csv_res.text)
+        self.assertIn("Water Cans", csv_res.text)
+
+    def test_custom_split_validation_and_member_protection(self) -> None:
+        self.client.post(
+            "/api/rooms",
+            json={"name": "Test Room", "members": ["Person A", "Person B"], "code": "VAL123"},
+        )
+        members = {m["name"]: m["id"] for m in self.client.get("/api/rooms/VAL123").json()["members"]}
+
+        # Mismatched custom split must return 400
+        bad = self.client.post(
+            "/api/rooms/VAL123/transactions",
+            json={
+                "paid_by_member_id": members["Person A"],
+                "title": "Bad Split",
+                "amount": 50.0,
+                "custom_splits": {str(members["Person A"]): 20.0, str(members["Person B"]): 20.0},
+            },
+        )
+        self.assertEqual(bad.status_code, 400)
+
+        # Valid custom split works
+        good = self.client.post(
+            "/api/rooms/VAL123/transactions",
+            json={
+                "paid_by_member_id": members["Person A"],
+                "title": "Custom Split Dinner",
+                "amount": 50.0,
+                "custom_splits": {str(members["Person A"]): 15.0, str(members["Person B"]): 35.0},
+            },
+        )
+        self.assertEqual(good.status_code, 201)
+
+        # Member with transactions cannot be removed
+        del_res = self.client.delete(f"/api/rooms/VAL123/members/{members['Person A']}")
+        self.assertEqual(del_res.status_code, 400)
+
+    def test_realtime_websocket_broadcast_between_roommates(self) -> None:
+        self.client.post(
+            "/api/rooms",
+            json={"name": "Live PUBG Room", "members": ["Person A", "Person B", "Person C"], "code": "LIVE99"},
+        )
+        snap = self.client.get("/api/rooms/LIVE99").json()
+        members = {m["name"]: m["id"] for m in snap["members"]}
+
+        with self.client.websocket_connect("/ws/rooms/LIVE99?player=Person%20A") as ws_a:
+            msg_a = ws_a.receive_json()
+            self.assertEqual(msg_a["event"], "connected")
+            # Consume initial presence broadcast for Person A
+            pres_a = ws_a.receive_json()
+            self.assertEqual(pres_a["event"], "presence_changed")
+
+            with self.client.websocket_connect("/ws/rooms/LIVE99?player=Person%20B") as ws_b:
+                msg_b = ws_b.receive_json()
+                self.assertEqual(msg_b["event"], "connected")
+                # Both sockets receive Person B's presence update
+                pres_b_on_b = ws_b.receive_json()
+                pres_b_on_a = ws_a.receive_json()
+                self.assertEqual(pres_b_on_b["event"], "presence_changed")
+                self.assertEqual(pres_b_on_a["event"], "presence_changed")
+                self.assertIn("Person A", pres_b_on_b["snapshot"]["online_members"])
+                self.assertIn("Person B", pres_b_on_b["snapshot"]["online_members"])
+
+                # Person A logs an expense -> Person B receives live broadcast immediately
+                post_res = self.client.post(
+                    "/api/rooms/LIVE99/transactions",
+                    json={
+                        "paid_by_member_id": members["Person A"],
+                        "title": "Evening Snacks",
+                        "amount": 300.0,
+                        "tx_date": "2026-12-12",
+                        "created_by_name": "Person A",
+                    },
+                )
+                self.assertEqual(post_res.status_code, 201)
+
+                event_for_b = ws_b.receive_json()
+                self.assertEqual(event_for_b["event"], "tx_added")
+                self.assertEqual(event_for_b["payload"]["transaction"]["title"], "Evening Snacks")
+                self.assertEqual(event_for_b["snapshot"]["summary"]["total_expense"], 300.0)
+
+    def test_database_persistence_and_room_listing(self) -> None:
+        create_res = self.client.post(
+            "/api/rooms",
+            json={"name": "Flat 206", "members": ["Person A", "Person B"], "code": "DB206"},
+        )
+        self.assertEqual(create_res.status_code, 201)
+        members = {m["name"]: m["id"] for m in create_res.json()["members"]}
+
+        self.client.post(
+            "/api/rooms/DB206/transactions",
+            json={
+                "paid_by_member_id": members["Person A"],
+                "title": "Electricity",
+                "amount": 500.0,
+                "tx_date": "2026-12-12",
+            },
+        )
+        self.client.close()
+
+        # Simulate a fresh server instance reading from the same SQLite database
+        with TestClient(app) as fresh_client:
+            rooms_res = fresh_client.get("/api/rooms")
+            self.assertEqual(rooms_res.status_code, 200)
+            rooms = rooms_res.json()["rooms"]
+            self.assertTrue(any(r["code"] == "DB206" and r["total_expense"] == 500.0 for r in rooms))
+
+            health_res = fresh_client.get("/api/health")
+            self.assertEqual(health_res.status_code, 200)
+            self.assertEqual(health_res.json()["database"]["engine"], "sqlite")
+            self.assertGreaterEqual(health_res.json()["database"]["transactions"], 1)
+
+    def test_mysql_config_and_placeholder_translation(self) -> None:
+        self.assertEqual(
+            database._to_mysql_placeholders("SELECT * FROM rooms WHERE code = ? AND name != '?'"),
+            "SELECT * FROM rooms WHERE code = %s AND name != '?'",
+        )
+
+        prev_db = os.environ.pop("SQUAD_DB_PATH", None)
+        prev_url = os.environ.get("DATABASE_URL")
+        try:
+            os.environ["DATABASE_URL"] = "mysql://squaduser:s3cr3t@db.example.com:3307/room_db"
+            cfg = database.get_mysql_config()
+            self.assertIsNotNone(cfg)
+            assert cfg is not None
+            self.assertEqual(cfg["host"], "db.example.com")
+            self.assertEqual(cfg["port"], 3307)
+            self.assertEqual(cfg["user"], "squaduser")
+            self.assertEqual(cfg["password"], "s3cr3t")
+            self.assertEqual(cfg["database"], "room_db")
+        finally:
+            if prev_url is None:
+                os.environ.pop("DATABASE_URL", None)
+            else:
+                os.environ["DATABASE_URL"] = prev_url
+            if prev_db is not None:
+                os.environ["SQUAD_DB_PATH"] = prev_db
+
+
+if __name__ == "__main__":
+    unittest.main()

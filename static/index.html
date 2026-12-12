@@ -1,0 +1,388 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SQUADROOM // Live Daily Room Expense Tracker</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="bg-grid" aria-hidden="true"></div>
+
+  <!-- Toast / Live Kill-Feed Notifications -->
+  <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
+  <!-- LOBBY VIEW (Create / Join Room) -->
+  <main id="lobbyView" class="lobby-shell">
+    <header class="lobby-hero">
+      <div class="brand-badge">
+        <span class="pulse-dot"></span>
+        <span>LIVE SQUAD EXPENSE LOBBY</span>
+      </div>
+      <h1>SQUAD<span class="accent">ROOM</span></h1>
+      <p class="subtitle">
+        Drop into a shared custom room with your roommates. Log daily room expenses,
+        split fairly across any squad size, and watch every rupee update live for everyone.
+      </p>
+    </header>
+
+    <section class="lobby-grid">
+      <!-- Create Room Card -->
+      <div class="card tactical-card">
+        <div class="card-header">
+          <span class="tag-pill tag-amber">HOST ROOM</span>
+          <h2>Create New Squad Room</h2>
+        </div>
+        <form id="createRoomForm" class="stack-form">
+          <div class="form-row">
+            <label for="roomNameInput">Room Name</label>
+            <input
+              id="roomNameInput"
+              type="text"
+              placeholder="e.g. Flat 402 Squad"
+              value="Room 101 Squad"
+              required
+              maxlength="60"
+            />
+          </div>
+
+          <div class="two-col">
+            <div class="form-row">
+              <label for="currencySelect">Currency</label>
+              <select id="currencySelect">
+                <option value="₹" selected>₹ (INR)</option>
+                <option value="$">$ (USD)</option>
+                <option value="€">€ (EUR)</option>
+                <option value="£">£ (GBP)</option>
+                <option value="AED">AED</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label for="customCodeInput">Room ID (Optional)</label>
+              <input
+                id="customCodeInput"
+                type="text"
+                placeholder="Auto (e.g. BG7X4K)"
+                maxlength="12"
+                style="text-transform: uppercase;"
+              />
+            </div>
+          </div>
+
+          <div class="form-row">
+            <label>Squad Members (add as many as you want)</label>
+            <div class="inline-add">
+              <input
+                id="newLobbyMemberInput"
+                type="text"
+                placeholder="Add person name (e.g. Person D)"
+                maxlength="40"
+              />
+              <button type="button" id="addLobbyMemberBtn" class="btn btn-secondary">
+                + Add
+              </button>
+            </div>
+            <div id="lobbyMembersChips" class="chip-list"></div>
+          </div>
+
+          <button type="submit" class="btn btn-primary btn-lg">
+            CREATE &amp; ENTER ROOM
+          </button>
+        </form>
+      </div>
+
+      <!-- Join Room Card -->
+      <div class="card tactical-card">
+        <div class="card-header">
+          <span class="tag-pill tag-green">JOIN SQUAD</span>
+          <h2>Enter Room ID</h2>
+        </div>
+        <form id="joinRoomForm" class="stack-form">
+          <div class="form-row">
+            <label for="joinCodeInput">Custom Room Code</label>
+            <input
+              id="joinCodeInput"
+              type="text"
+              placeholder="Enter 6-char code (e.g. BG7X4K)"
+              required
+              maxlength="12"
+              class="code-input"
+            />
+          </div>
+          <button type="submit" class="btn btn-emerald btn-lg">
+            JOIN LIVE ROOM
+          </button>
+        </form>
+
+        <div class="recent-section">
+          <div class="recent-header">
+            <span>SAVED ROOMS (DATABASE)</span>
+            <button type="button" id="refreshRoomsBtn" class="link-btn">Refresh</button>
+          </div>
+          <div id="recentRoomsList" class="recent-list">
+            <p class="muted-text">Loading rooms from database...</p>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ACTIVE ROOM VIEW -->
+  <div id="roomView" class="room-shell hidden">
+    <!-- Top Tactical HUD -->
+    <header class="hud-bar">
+      <div class="hud-left">
+        <div class="hud-logo">SQUAD<span class="accent">ROOM</span></div>
+        <div class="room-title-wrap">
+          <h1 id="hudRoomName">Room</h1>
+          <div class="room-code-pill">
+            <span>ID:</span>
+            <strong id="hudRoomCode">------</strong>
+            <button type="button" id="copyCodeBtn" class="icon-mini-btn" title="Copy Room Code">
+              Copy
+            </button>
+            <button type="button" id="copyLinkBtn" class="icon-mini-btn" title="Copy Shareable Link">
+              Link
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="hud-right">
+        <div id="wsStatusPill" class="ws-pill ws-connecting">
+          <span class="pulse-dot"></span>
+          <span id="wsStatusText">CONNECTING</span>
+        </div>
+
+        <label class="identity-picker">
+          <span class="id-label">PLAYING AS</span>
+          <select id="activePlayerSelect"></select>
+        </label>
+
+        <button type="button" id="exportCsvBtn" class="btn btn-secondary btn-sm">
+          Export CSV
+        </button>
+        <button type="button" id="leaveRoomBtn" class="btn btn-ghost btn-sm">
+          Switch Room
+        </button>
+      </div>
+    </header>
+
+    <!-- Squad Roster Strip (PUBG Lobby Slots) -->
+    <section class="squad-section">
+      <div class="section-bar">
+        <div class="section-title">
+          <span class="tag-pill tag-amber">SQUAD ROSTER</span>
+          <span id="squadCountText" class="muted-text">0 members</span>
+        </div>
+        <form id="addMemberForm" class="inline-add compact-add">
+          <input
+            id="addMemberInput"
+            type="text"
+            placeholder="Add new roommate..."
+            maxlength="40"
+            required
+          />
+          <button type="submit" class="btn btn-secondary btn-sm">+ Add Person</button>
+        </form>
+      </div>
+      <div id="squadRosterGrid" class="squad-grid"></div>
+    </section>
+
+    <!-- Main Two-Column Arena -->
+    <main class="arena-grid">
+      <!-- Left Column: Drop Expense + Settlements + Live Feed -->
+      <aside class="arena-left">
+        <!-- Drop Expense Form -->
+        <section class="card tactical-card">
+          <div class="card-header-row">
+            <div>
+              <span class="tag-pill tag-amber">DROP EXPENSE</span>
+              <h2>Log Daily Spend</h2>
+            </div>
+            <span id="todayLabel" class="muted-text"></span>
+          </div>
+
+          <form id="txForm" class="stack-form">
+            <div class="quick-presets" aria-label="Quick expense presets">
+              <button type="button" class="preset-chip" data-title="Groceries" data-cat="Groceries">Groceries</button>
+              <button type="button" class="preset-chip" data-title="Milk & Water" data-cat="Food">Milk &amp; Water</button>
+              <button type="button" class="preset-chip" data-title="Dinner / Food" data-cat="Food">Dinner</button>
+              <button type="button" class="preset-chip" data-title="Electricity Bill" data-cat="Utilities">Electricity</button>
+              <button type="button" class="preset-chip" data-title="WiFi / Internet" data-cat="Utilities">WiFi</button>
+              <button type="button" class="preset-chip" data-title="Room Rent" data-cat="Rent">Rent</button>
+            </div>
+
+            <div class="two-col">
+              <div class="form-row">
+                <label for="txAmount">Amount (<span class="curr-sym">₹</span>)</label>
+                <input
+                  id="txAmount"
+                  type="number"
+                  step="0.01"
+                  min="0.01"
+                  placeholder="0.00"
+                  required
+                  class="amount-input"
+                />
+              </div>
+              <div class="form-row">
+                <label for="txDate">Date</label>
+                <input id="txDate" type="date" required />
+              </div>
+            </div>
+
+            <div class="form-row">
+              <label for="txTitle">Description</label>
+              <input
+                id="txTitle"
+                type="text"
+                placeholder="What was spent for the room?"
+                required
+                maxlength="120"
+              />
+            </div>
+
+            <div class="two-col">
+              <div class="form-row">
+                <label for="txPaidBy">Paid By</label>
+                <select id="txPaidBy" required></select>
+              </div>
+              <div class="form-row">
+                <label for="txCategory">Category</label>
+                <select id="txCategory">
+                  <option value="Groceries">Groceries</option>
+                  <option value="Food">Food &amp; Drinks</option>
+                  <option value="Utilities">Utilities</option>
+                  <option value="Rent">Rent</option>
+                  <option value="Supplies">Room Supplies</option>
+                  <option value="General" selected>General</option>
+                </select>
+              </div>
+            </div>
+
+            <!-- Split Selector -->
+            <div class="split-box">
+              <div class="split-header">
+                <label>Share / Split Between</label>
+                <div class="split-mode-tabs">
+                  <button type="button" id="splitEqualBtn" class="mode-tab active">Equal</button>
+                  <button type="button" id="splitCustomBtn" class="mode-tab">Custom</button>
+                </div>
+              </div>
+
+              <div id="equalSplitPanel">
+                <div class="split-actions">
+                  <button type="button" id="selectAllSplitBtn" class="link-btn">Select All</button>
+                  <span id="perPersonPreview" class="accent-text">₹0.00 / person</span>
+                </div>
+                <div id="equalSplitCheckboxes" class="split-chips"></div>
+              </div>
+
+              <div id="customSplitPanel" class="hidden">
+                <div id="customSplitInputs" class="custom-split-list"></div>
+                <div id="customSplitRemaining" class="split-remaining">Remaining: ₹0.00</div>
+              </div>
+            </div>
+
+            <div class="form-row">
+              <label for="txNotes">Note (Optional)</label>
+              <input id="txNotes" type="text" placeholder="Receipt info or remarks..." maxlength="300" />
+            </div>
+
+            <button type="submit" class="btn btn-primary btn-lg">
+              BROADCAST TO ROOM
+            </button>
+          </form>
+        </section>
+
+        <!-- Settlement Plan -->
+        <section class="card tactical-card">
+          <div class="card-header-row">
+            <div>
+              <span class="tag-pill tag-green">SETTLEMENT</span>
+              <h2>Who Pays Whom</h2>
+            </div>
+          </div>
+          <div id="settlementList" class="settlement-list"></div>
+        </section>
+
+        <!-- Live Room Activity Kill-Feed -->
+        <section class="card tactical-card">
+          <div class="card-header-row">
+            <div>
+              <span class="tag-pill tag-cyan">LIVE FEED</span>
+              <h2>Room Activity</h2>
+            </div>
+          </div>
+          <ul id="activityFeed" class="activity-feed">
+            <li class="muted-text">Waiting for live events...</li>
+          </ul>
+        </section>
+      </aside>
+
+      <!-- Right Column: Daily Transaction Report -->
+      <section class="arena-right">
+        <!-- KPI Summary -->
+        <div class="kpi-strip">
+          <div class="kpi-card">
+            <span class="kpi-label">TOTAL ROOM SPEND</span>
+            <strong id="kpiTotalSpend" class="kpi-value">₹0.00</strong>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">ACTIVE DAYS</span>
+            <strong id="kpiActiveDays" class="kpi-value">0</strong>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">ENTRIES SHOWN</span>
+            <strong id="kpiEntryCount" class="kpi-value">0</strong>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">YOUR NET STATUS</span>
+            <strong id="kpiMyNet" class="kpi-value">₹0.00</strong>
+          </div>
+        </div>
+
+        <!-- Report Filters -->
+        <div class="card filter-bar">
+          <div class="filter-field">
+            <label for="filterFrom">From</label>
+            <input id="filterFrom" type="date" />
+          </div>
+          <div class="filter-field">
+            <label for="filterTo">To</label>
+            <input id="filterTo" type="date" />
+          </div>
+          <div class="filter-field">
+            <label for="filterMember">Person</label>
+            <select id="filterMember">
+              <option value="">All Squad</option>
+            </select>
+          </div>
+          <div class="filter-field">
+            <label for="filterCategory">Category</label>
+            <select id="filterCategory">
+              <option value="">All Categories</option>
+              <option value="Groceries">Groceries</option>
+              <option value="Food">Food</option>
+              <option value="Utilities">Utilities</option>
+              <option value="Rent">Rent</option>
+              <option value="Supplies">Supplies</option>
+              <option value="General">General</option>
+            </select>
+          </div>
+          <div class="filter-actions">
+            <button type="button" id="applyFiltersBtn" class="btn btn-secondary btn-sm">Apply</button>
+            <button type="button" id="resetFiltersBtn" class="btn btn-ghost btn-sm">Reset</button>
+          </div>
+        </div>
+
+        <!-- Daily Grouped Report -->
+        <div id="dailyReportContainer" class="daily-report-list"></div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

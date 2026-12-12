@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from dotenv import load_dotenv
 
@@ -58,12 +58,16 @@ def get_mysql_config() -> dict[str, Any] | None:
         database_url = (os.environ.get(url_var) or "").strip()
         if database_url.startswith("mysql://") or database_url.startswith("mysql+pymysql://"):
             parsed = urlparse(database_url)
+            qs = parse_qs(parsed.query)
+            ssl_mode = (qs.get("ssl-mode") or qs.get("sslmode") or [""])[0].lower()
+            use_ssl = ssl_mode in ("required", "verify_ca", "verify_identity", "true", "1")
             return {
                 "host": parsed.hostname or "127.0.0.1",
                 "port": int(parsed.port or 3306),
                 "user": unquote(parsed.username or "root"),
                 "password": unquote(parsed.password or ""),
                 "database": (parsed.path or "/squad_room").lstrip("/") or "squad_room",
+                "ssl": use_ssl or (os.environ.get("MYSQL_SSL") or "").lower() in ("1", "true", "yes"),
             }
 
     engine = (os.environ.get("DB_ENGINE") or "").strip().lower()
@@ -75,6 +79,7 @@ def get_mysql_config() -> dict[str, Any] | None:
             "user": os.environ.get("MYSQL_USER") or os.environ.get("MYSQLUSER") or "root",
             "password": os.environ.get("MYSQL_PASSWORD") or os.environ.get("MYSQLPASSWORD") or "",
             "database": os.environ.get("MYSQL_DATABASE") or os.environ.get("MYSQLDATABASE") or "squad_room",
+            "ssl": (os.environ.get("MYSQL_SSL") or "").lower() in ("1", "true", "yes"),
         }
 
     return None
@@ -132,6 +137,22 @@ def _validate_mysql_identifier(name: str) -> str:
     return name
 
 
+def _mysql_connect_kwargs(mysql_cfg: dict[str, Any], include_db: bool = True) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {
+        "host": mysql_cfg["host"],
+        "port": mysql_cfg["port"],
+        "user": mysql_cfg["user"],
+        "password": mysql_cfg["password"],
+        "charset": "utf8mb4",
+        "connect_timeout": 5,
+    }
+    if include_db:
+        kwargs["database"] = mysql_cfg["database"]
+    if mysql_cfg.get("ssl"):
+        kwargs["ssl"] = {"ssl": {}}
+    return kwargs
+
+
 @contextmanager
 def get_conn() -> Iterator[_DBSession]:
     """Yield a configured database session (MySQL if configured, else SQLite)."""
@@ -141,15 +162,9 @@ def get_conn() -> Iterator[_DBSession]:
         import pymysql.cursors
 
         conn = pymysql.connect(
-            host=mysql_cfg["host"],
-            port=mysql_cfg["port"],
-            user=mysql_cfg["user"],
-            password=mysql_cfg["password"],
-            database=mysql_cfg["database"],
-            charset="utf8mb4",
+            **_mysql_connect_kwargs(mysql_cfg, include_db=True),
             cursorclass=pymysql.cursors.DictCursor,
             autocommit=False,
-            connect_timeout=5,
         )
         session = _DBSession(conn, "mysql")
         try:
@@ -186,23 +201,26 @@ def init_db() -> None:
         import pymysql
 
         db_name = _validate_mysql_identifier(mysql_cfg["database"])
-        bootstrap = pymysql.connect(
-            host=mysql_cfg["host"],
-            port=mysql_cfg["port"],
-            user=mysql_cfg["user"],
-            password=mysql_cfg["password"],
-            charset="utf8mb4",
-            autocommit=True,
-            connect_timeout=5,
-        )
         try:
-            with bootstrap.cursor() as cur:
-                cur.execute(
-                    f"CREATE DATABASE IF NOT EXISTS `{db_name}` "
-                    "CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
+            probe = pymysql.connect(**_mysql_connect_kwargs(mysql_cfg, include_db=True))
+            probe.close()
+        except pymysql.err.OperationalError as exc:
+            # Error 1049: Unknown database -> create it if permitted
+            if exc.args and exc.args[0] == 1049:
+                bootstrap = pymysql.connect(
+                    **_mysql_connect_kwargs(mysql_cfg, include_db=False),
+                    autocommit=True,
                 )
-        finally:
-            bootstrap.close()
+                try:
+                    with bootstrap.cursor() as cur:
+                        cur.execute(
+                            f"CREATE DATABASE IF NOT EXISTS `{db_name}` "
+                            "CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
+                        )
+                finally:
+                    bootstrap.close()
+            else:
+                raise
 
         ddl_statements = [
             """

@@ -20,6 +20,10 @@
       "dest": "/static/$1"
     },
     {
+      "src": "/",
+      "dest": "/static/index.html"
+    },
+    {
       "src": "/(.*)",
       "dest": "api/index.py"
     }

@@ -264,8 +264,29 @@ class SquadRoomAppTest(unittest.TestCase):
             assert rcfg is not None
             self.assertEqual(rcfg["host"], "mysql.railway.internal")
             self.assertEqual(rcfg["database"], "railway")
-        finally:
+
             os.environ.pop("MYSQL_URL", None)
+            os.environ["Host"] = "gateway01.ap-southeast-1.prod.aws.tidbcloud.com"
+            os.environ["Port"] = "4000"
+            os.environ["SQL_User"] = "2abc.root"
+            os.environ["Password"] = "tidbpass"
+            tcfg = database.get_mysql_config()
+            self.assertIsNotNone(tcfg)
+            assert tcfg is not None
+            self.assertEqual(tcfg["host"], "gateway01.ap-southeast-1.prod.aws.tidbcloud.com")
+            self.assertEqual(tcfg["port"], 4000)
+            self.assertEqual(tcfg["user"], "2abc.root")
+            self.assertEqual(tcfg["password"], "tidbpass")
+            self.assertTrue(tcfg["ssl"])
+            tkwargs = database._mysql_connect_kwargs(tcfg)
+            self.assertEqual(tkwargs["connect_timeout"], 5)
+            self.assertEqual(tkwargs["read_timeout"], 10)
+            self.assertTrue(
+                tkwargs.get("ssl_verify_cert") or "ssl" in tkwargs
+            )
+        finally:
+            for k in ("MYSQL_URL", "Host", "Port", "SQL_User", "Password"):
+                os.environ.pop(k, None)
             if prev_url is None:
                 os.environ.pop("DATABASE_URL", None)
             else:
@@ -298,6 +319,127 @@ class SquadRoomAppTest(unittest.TestCase):
             self.assertEqual(idx_alias.status_code, 200)
             css = vc.get("/static/styles.css")
             self.assertEqual(css.status_code, 200)
+
+    def test_owner_access_control_and_month_filter(self) -> None:
+        create_res = self.client.post(
+            "/api/rooms",
+            json={
+                "name": "Flat 402",
+                "members": ["Owner A", "Member B"],
+                "code": "OWN402",
+                "owner_name": "Owner A",
+                "claim_owner": True,
+            },
+        )
+        self.assertEqual(create_res.status_code, 201)
+        data = create_res.json()
+        owner_token = data.get("owner_token", "")
+        self.assertTrue(owner_token)
+        self.assertTrue(data["room"]["is_owner"])
+        members = {m["name"]: m["id"] for m in data["members"]}
+
+        # Public GET without token must not leak owner_token and shows is_owner=False
+        public_snap = self.client.get("/api/rooms/OWN402").json()
+        self.assertFalse(public_snap["room"]["is_owner"])
+        self.assertNotIn("owner_token", public_snap["room"])
+
+        # Owner GET with token shows is_owner=True
+        owner_snap = self.client.get(
+            "/api/rooms/OWN402", headers={"X-Owner-Token": owner_token}
+        ).json()
+        self.assertTrue(owner_snap["room"]["is_owner"])
+
+        # Verify owner endpoint
+        self.assertFalse(
+            self.client.post(
+                "/api/rooms/OWN402/verify-owner",
+                headers={"X-Owner-Token": "wrong-token"},
+            ).json()["is_owner"]
+        )
+        self.assertTrue(
+            self.client.post(
+                "/api/rooms/OWN402/verify-owner",
+                headers={"X-Owner-Token": owner_token},
+            ).json()["is_owner"]
+        )
+
+        # Non-owner cannot add members (403)
+        add_denied = self.client.post("/api/rooms/OWN402/members", json={"name": "Member C"})
+        self.assertEqual(add_denied.status_code, 403)
+
+        # Owner can add and remove members
+        add_ok = self.client.post(
+            "/api/rooms/OWN402/members",
+            json={"name": "Member C"},
+            headers={"X-Owner-Token": owner_token},
+        )
+        self.assertEqual(add_ok.status_code, 201)
+        c_id = add_ok.json()["member"]["id"]
+
+        del_mem_denied = self.client.delete(f"/api/rooms/OWN402/members/{c_id}")
+        self.assertEqual(del_mem_denied.status_code, 403)
+        del_mem_ok = self.client.delete(
+            f"/api/rooms/OWN402/members/{c_id}",
+            headers={"X-Owner-Token": owner_token},
+        )
+        self.assertEqual(del_mem_ok.status_code, 200)
+
+        # Regular expenses across two months
+        tx_nov = self.client.post(
+            "/api/rooms/OWN402/transactions",
+            json={
+                "paid_by_member_id": members["Owner A"],
+                "title": "Groceries",
+                "amount": 120.0,
+                "tx_date": "2026-11-15",
+                "category": "Groceries",
+            },
+        )
+        self.assertEqual(tx_nov.status_code, 201)
+        tx_nov_id = tx_nov.json()["transaction"]["id"]
+
+        tx_dec = self.client.post(
+            "/api/rooms/OWN402/transactions",
+            json={
+                "paid_by_member_id": members["Member B"],
+                "title": "Water",
+                "amount": 80.0,
+                "tx_date": "2026-12-05",
+                "category": "Food",
+            },
+        )
+        self.assertEqual(tx_dec.status_code, 201)
+
+        # Non-owner cannot settle up or delete transactions
+        settle_denied = self.client.post(
+            "/api/rooms/OWN402/transactions",
+            json={
+                "paid_by_member_id": members["Member B"],
+                "title": "Settlement",
+                "amount": 20.0,
+                "tx_date": "2026-12-06",
+                "tx_type": "settlement",
+                "split_member_ids": [members["Owner A"]],
+            },
+        )
+        self.assertEqual(settle_denied.status_code, 403)
+
+        del_tx_denied = self.client.delete(f"/api/rooms/OWN402/transactions/{tx_nov_id}")
+        self.assertEqual(del_tx_denied.status_code, 403)
+
+        # Month filter returns month's spend while keeping all-time total_expense
+        dec_snap = self.client.get("/api/rooms/OWN402?month=2026-12").json()
+        self.assertEqual(dec_snap["summary"]["total_expense"], 200.0)
+        self.assertEqual(dec_snap["summary"]["filtered_expense"], 80.0)
+        self.assertEqual(dec_snap["summary"]["filtered_count"], 1)
+        self.assertEqual(dec_snap["daily_report"][0]["date"], "2026-12-05")
+
+        # Owner can delete transactions
+        del_tx_ok = self.client.delete(
+            f"/api/rooms/OWN402/transactions/{tx_nov_id}",
+            headers={"X-Owner-Token": owner_token},
+        )
+        self.assertEqual(del_tx_ok.status_code, 200)
 
 
 if __name__ == "__main__":

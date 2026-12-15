@@ -150,11 +150,8 @@ def ensure_db_initialized() -> None:
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    try:
-        ensure_db_initialized()
-    except Exception:
-        # Defer DB error reporting to /api/* endpoints so static HTML still loads.
-        pass
+    # DB initialization happens lazily in db_init_middleware / /api/health
+    # so cold starts never block serving static HTML.
     yield
 
 

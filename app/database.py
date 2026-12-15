@@ -7,6 +7,7 @@ import random
 import re
 import secrets
 import sqlite3
+import ssl
 import string
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -177,19 +178,56 @@ def _validate_mysql_identifier(name: str) -> str:
     return name
 
 
+def _resolve_ca_bundle() -> str | None:
+    """Return a valid CA bundle path if available on the host or via certifi."""
+    explicit = (os.environ.get("MYSQL_SSL_CA") or os.environ.get("SSL_CA") or "").strip()
+    if explicit and Path(explicit).exists():
+        return explicit
+    try:
+        import certifi
+
+        cpath = certifi.where()
+        if cpath and Path(cpath).exists():
+            return cpath
+    except ImportError:
+        pass
+    default_ca = ssl.get_default_verify_paths().cafile
+    if default_ca and Path(default_ca).exists():
+        return default_ca
+    for candidate in (
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/cert.pem",
+    ):
+        if Path(candidate).exists():
+            return candidate
+    return None
+
+
 def _mysql_connect_kwargs(mysql_cfg: dict[str, Any], include_db: bool = True) -> dict[str, Any]:
+    host_val = str(mysql_cfg["host"])
+    port_val = int(mysql_cfg["port"])
     kwargs: dict[str, Any] = {
-        "host": mysql_cfg["host"],
-        "port": mysql_cfg["port"],
+        "host": host_val,
+        "port": port_val,
         "user": mysql_cfg["user"],
         "password": mysql_cfg["password"],
         "charset": "utf8mb4",
         "connect_timeout": 5,
+        "read_timeout": 10,
+        "write_timeout": 10,
     }
     if include_db:
         kwargs["database"] = mysql_cfg["database"]
     if mysql_cfg.get("ssl"):
-        kwargs["ssl"] = {"ssl": {}}
+        is_tidb = "tidbcloud.com" in host_val.lower() or port_val == 4000
+        ca_bundle = _resolve_ca_bundle() if (is_tidb or os.environ.get("MYSQL_SSL_CA")) else None
+        if ca_bundle:
+            kwargs["ssl_ca"] = ca_bundle
+            kwargs["ssl_verify_cert"] = True
+            kwargs["ssl_verify_identity"] = True
+        else:
+            kwargs["ssl"] = {"ssl": {}}
     return kwargs
 
 
@@ -241,27 +279,6 @@ def init_db() -> None:
         import pymysql
 
         db_name = _validate_mysql_identifier(mysql_cfg["database"])
-        try:
-            probe = pymysql.connect(**_mysql_connect_kwargs(mysql_cfg, include_db=True))
-            probe.close()
-        except pymysql.err.OperationalError as exc:
-            # Error 1049: Unknown database -> create it if permitted
-            if exc.args and exc.args[0] == 1049:
-                bootstrap = pymysql.connect(
-                    **_mysql_connect_kwargs(mysql_cfg, include_db=False),
-                    autocommit=True,
-                )
-                try:
-                    with bootstrap.cursor() as cur:
-                        cur.execute(
-                            f"CREATE DATABASE IF NOT EXISTS `{db_name}` "
-                            "CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
-                        )
-                finally:
-                    bootstrap.close()
-            else:
-                raise
-
         ddl_statements = [
             """
             CREATE TABLE IF NOT EXISTS rooms (
@@ -321,21 +338,44 @@ def init_db() -> None:
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
             """,
         ]
-        with get_conn() as session:
-            for stmt in ddl_statements:
-                session.execute(stmt)
-            cols = {
-                str(r["Field"]).lower()
-                for r in session.execute("SHOW COLUMNS FROM rooms").fetchall()
-            }
-            if "owner_name" not in cols:
-                session.execute(
-                    "ALTER TABLE rooms ADD COLUMN owner_name VARCHAR(40) NOT NULL DEFAULT ''"
+
+        def _apply_mysql_schema() -> None:
+            with get_conn() as session:
+                for stmt in ddl_statements:
+                    session.execute(stmt)
+                cols = {
+                    str(r["Field"]).lower()
+                    for r in session.execute("SHOW COLUMNS FROM rooms").fetchall()
+                }
+                if "owner_name" not in cols:
+                    session.execute(
+                        "ALTER TABLE rooms ADD COLUMN owner_name VARCHAR(40) NOT NULL DEFAULT ''"
+                    )
+                if "owner_token" not in cols:
+                    session.execute(
+                        "ALTER TABLE rooms ADD COLUMN owner_token VARCHAR(64) NOT NULL DEFAULT ''"
+                    )
+
+        try:
+            _apply_mysql_schema()
+        except pymysql.err.OperationalError as exc:
+            # Error 1049: Unknown database -> create it if permitted, then retry once
+            if exc.args and exc.args[0] == 1049:
+                bootstrap = pymysql.connect(
+                    **_mysql_connect_kwargs(mysql_cfg, include_db=False),
+                    autocommit=True,
                 )
-            if "owner_token" not in cols:
-                session.execute(
-                    "ALTER TABLE rooms ADD COLUMN owner_token VARCHAR(64) NOT NULL DEFAULT ''"
-                )
+                try:
+                    with bootstrap.cursor() as cur:
+                        cur.execute(
+                            f"CREATE DATABASE IF NOT EXISTS `{db_name}` "
+                            "CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
+                        )
+                finally:
+                    bootstrap.close()
+                _apply_mysql_schema()
+            else:
+                raise
         return
 
     with get_conn() as session:

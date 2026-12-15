@@ -42,6 +42,8 @@ class CreateRoomRequest(BaseModel):
     currency: str = Field(default="₹", max_length=4)
     members: list[str] = Field(default_factory=lambda: ["Person A", "Person B", "Person C"])
     code: str | None = Field(default=None, max_length=12)
+    owner_name: str = Field(default="", max_length=40)
+    claim_owner: bool = False
 
 
 class AddMemberRequest(BaseModel):
@@ -203,6 +205,20 @@ async def list_rooms_endpoint() -> dict[str, Any]:
     return {"rooms": database.list_rooms()}
 
 
+def _require_owner(code: str, request: Request) -> None:
+    """Reject administrative actions unless the caller holds the room's owner token."""
+    token = request.headers.get("X-Owner-Token")
+    try:
+        allowed = database.is_room_owner(code, token)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if not allowed:
+        raise HTTPException(
+            status_code=403,
+            detail="Only the flat owner who created this room can perform this action.",
+        )
+
+
 @app.post("/api/rooms", status_code=201)
 async def create_room_endpoint(req: CreateRoomRequest) -> dict[str, Any]:
     """Create a new shared expense room with initial squad members."""
@@ -213,40 +229,66 @@ async def create_room_endpoint(req: CreateRoomRequest) -> dict[str, Any]:
             currency=req.currency,
             initial_members=req.members,
             code=req.code,
+            owner_name=req.owner_name,
+            claim_owner=req.claim_owner,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    return settlement.build_room_snapshot(
-        room["code"], online_members=manager.online_players(room["code"])
+    owner_token = room.pop("owner_token", "")
+    snap = settlement.build_room_snapshot(
+        room["code"],
+        online_members=manager.online_players(room["code"]),
+        is_owner=True,
     )
+    if owner_token:
+        snap["owner_token"] = owner_token
+    return snap
 
 
 @app.get("/api/rooms/{code}")
 async def get_room_endpoint(
     code: str,
+    request: Request,
     date_from: str | None = Query(default=None),
     date_to: str | None = Query(default=None),
+    month: str | None = Query(default=None),
     member_id: int | None = Query(default=None),
     category: str | None = Query(default=None),
 ) -> dict[str, Any]:
     """Return full room state, daily report, balances, and settlement suggestions."""
     try:
+        is_owner = database.is_room_owner(code, request.headers.get("X-Owner-Token"))
         return settlement.build_room_snapshot(
             code,
             online_members=manager.online_players(code),
             date_from=date_from,
             date_to=date_to,
+            month=month,
             member_id=member_id,
             category=category,
+            is_owner=is_owner,
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
+@app.post("/api/rooms/{code}/verify-owner")
+async def verify_owner_endpoint(code: str, request: Request) -> dict[str, Any]:
+    """Verify whether the provided X-Owner-Token belongs to the room creator."""
+    try:
+        is_owner = database.is_room_owner(code, request.headers.get("X-Owner-Token"))
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"is_owner": is_owner}
+
+
 @app.post("/api/rooms/{code}/members", status_code=201)
-async def add_member_endpoint(code: str, req: AddMemberRequest) -> dict[str, Any]:
+async def add_member_endpoint(
+    code: str, req: AddMemberRequest, request: Request
+) -> dict[str, Any]:
     """Add a new person to the room and notify all connected squad members."""
+    _require_owner(code, request)
     try:
         member = database.add_member(code, req.name, req.color)
     except LookupError as exc:
@@ -258,14 +300,19 @@ async def add_member_endpoint(code: str, req: AddMemberRequest) -> dict[str, Any
     return {
         "member": member,
         "snapshot": settlement.build_room_snapshot(
-            code, online_members=manager.online_players(code)
+            code,
+            online_members=manager.online_players(code),
+            is_owner=True,
         ),
     }
 
 
 @app.delete("/api/rooms/{code}/members/{member_id}")
-async def remove_member_endpoint(code: str, member_id: int) -> dict[str, Any]:
+async def remove_member_endpoint(
+    code: str, member_id: int, request: Request
+) -> dict[str, Any]:
     """Remove an unused member from the room."""
+    _require_owner(code, request)
     try:
         removed = database.remove_member(code, member_id)
     except LookupError as exc:
@@ -277,14 +324,21 @@ async def remove_member_endpoint(code: str, member_id: int) -> dict[str, Any]:
     return {
         "removed": removed,
         "snapshot": settlement.build_room_snapshot(
-            code, online_members=manager.online_players(code)
+            code,
+            online_members=manager.online_players(code),
+            is_owner=True,
         ),
     }
 
 
 @app.post("/api/rooms/{code}/transactions", status_code=201)
-async def add_transaction_endpoint(code: str, req: CreateTransactionRequest) -> dict[str, Any]:
+async def add_transaction_endpoint(
+    code: str, req: CreateTransactionRequest, request: Request
+) -> dict[str, Any]:
     """Add a daily expense or settlement and broadcast immediately to the room."""
+    if req.tx_type == "settlement":
+        _require_owner(code, request)
+    is_owner = database.is_room_owner(code, request.headers.get("X-Owner-Token"))
     tx_date = (req.tx_date or "").strip() or date.today().isoformat()
     try:
         amount_cents = to_cents(req.amount)
@@ -321,14 +375,19 @@ async def add_transaction_endpoint(code: str, req: CreateTransactionRequest) -> 
     return {
         "transaction": tx,
         "snapshot": settlement.build_room_snapshot(
-            code, online_members=manager.online_players(code)
+            code,
+            online_members=manager.online_players(code),
+            is_owner=is_owner,
         ),
     }
 
 
 @app.delete("/api/rooms/{code}/transactions/{tx_id}")
-async def delete_transaction_endpoint(code: str, tx_id: int) -> dict[str, Any]:
+async def delete_transaction_endpoint(
+    code: str, tx_id: int, request: Request
+) -> dict[str, Any]:
     """Delete a transaction and broadcast the updated ledger to everyone in the room."""
+    _require_owner(code, request)
     try:
         deleted = database.delete_transaction(code, tx_id)
     except LookupError as exc:
@@ -338,7 +397,9 @@ async def delete_transaction_endpoint(code: str, tx_id: int) -> dict[str, Any]:
     return {
         "deleted": deleted,
         "snapshot": settlement.build_room_snapshot(
-            code, online_members=manager.online_players(code)
+            code,
+            online_members=manager.online_players(code),
+            is_owner=True,
         ),
     }
 
@@ -348,6 +409,7 @@ async def export_csv_endpoint(
     code: str,
     date_from: str | None = Query(default=None),
     date_to: str | None = Query(default=None),
+    month: str | None = Query(default=None),
     member_id: int | None = Query(default=None),
     category: str | None = Query(default=None),
 ) -> StreamingResponse:
@@ -358,6 +420,7 @@ async def export_csv_endpoint(
             online_members=manager.online_players(code),
             date_from=date_from,
             date_to=date_to,
+            month=month,
             member_id=member_id,
             category=category,
         )

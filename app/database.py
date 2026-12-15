@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import random
 import re
+import secrets
 import sqlite3
 import string
 from contextlib import contextmanager
@@ -71,15 +72,54 @@ def get_mysql_config() -> dict[str, Any] | None:
             }
 
     engine = (os.environ.get("DB_ENGINE") or "").strip().lower()
-    mysql_host = (os.environ.get("MYSQL_HOST") or os.environ.get("MYSQLHOST") or "").strip()
+    mysql_host = (
+        os.environ.get("MYSQL_HOST")
+        or os.environ.get("MYSQLHOST")
+        or os.environ.get("TIDB_HOST")
+        or os.environ.get("Host")
+        or ""
+    ).strip()
+    sql_user = (
+        os.environ.get("MYSQL_USER")
+        or os.environ.get("MYSQLUSER")
+        or os.environ.get("TIDB_USER")
+        or os.environ.get("SQL_User")
+        or os.environ.get("SQL_USER")
+        or ""
+    ).strip()
+    if not mysql_host and (engine == "mysql" or sql_user):
+        mysql_host = (os.environ.get("HOST") or "").strip()
+
     if engine == "mysql" or mysql_host:
+        host_val = mysql_host or "127.0.0.1"
+        port_val = int(
+            os.environ.get("MYSQL_PORT")
+            or os.environ.get("MYSQLPORT")
+            or os.environ.get("TIDB_PORT")
+            or os.environ.get("Port")
+            or 3306
+        )
+        ssl_env = (os.environ.get("MYSQL_SSL") or "").lower() in ("1", "true", "yes")
+        is_tidb = "tidbcloud.com" in host_val.lower() or port_val == 4000
         return {
-            "host": mysql_host or "127.0.0.1",
-            "port": int(os.environ.get("MYSQL_PORT") or os.environ.get("MYSQLPORT") or 3306),
-            "user": os.environ.get("MYSQL_USER") or os.environ.get("MYSQLUSER") or "root",
-            "password": os.environ.get("MYSQL_PASSWORD") or os.environ.get("MYSQLPASSWORD") or "",
-            "database": os.environ.get("MYSQL_DATABASE") or os.environ.get("MYSQLDATABASE") or "squad_room",
-            "ssl": (os.environ.get("MYSQL_SSL") or "").lower() in ("1", "true", "yes"),
+            "host": host_val,
+            "port": port_val,
+            "user": sql_user or "root",
+            "password": (
+                os.environ.get("MYSQL_PASSWORD")
+                or os.environ.get("MYSQLPASSWORD")
+                or os.environ.get("TIDB_PASSWORD")
+                or os.environ.get("Password")
+                or ""
+            ),
+            "database": (
+                os.environ.get("MYSQL_DATABASE")
+                or os.environ.get("MYSQLDATABASE")
+                or os.environ.get("TIDB_DATABASE")
+                or os.environ.get("Database")
+                or "squad_room"
+            ),
+            "ssl": ssl_env or is_tidb,
         }
 
     return None
@@ -228,6 +268,8 @@ def init_db() -> None:
                 code VARCHAR(16) PRIMARY KEY,
                 name VARCHAR(60) NOT NULL,
                 currency VARCHAR(8) NOT NULL DEFAULT '₹',
+                owner_name VARCHAR(40) NOT NULL DEFAULT '',
+                owner_token VARCHAR(64) NOT NULL DEFAULT '',
                 created_at VARCHAR(40) NOT NULL
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
             """,
@@ -282,6 +324,18 @@ def init_db() -> None:
         with get_conn() as session:
             for stmt in ddl_statements:
                 session.execute(stmt)
+            cols = {
+                str(r["Field"]).lower()
+                for r in session.execute("SHOW COLUMNS FROM rooms").fetchall()
+            }
+            if "owner_name" not in cols:
+                session.execute(
+                    "ALTER TABLE rooms ADD COLUMN owner_name VARCHAR(40) NOT NULL DEFAULT ''"
+                )
+            if "owner_token" not in cols:
+                session.execute(
+                    "ALTER TABLE rooms ADD COLUMN owner_token VARCHAR(64) NOT NULL DEFAULT ''"
+                )
         return
 
     with get_conn() as session:
@@ -295,6 +349,8 @@ def init_db() -> None:
                 code TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
                 currency TEXT NOT NULL DEFAULT '₹',
+                owner_name TEXT NOT NULL DEFAULT '',
+                owner_token TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL
             );
 
@@ -334,6 +390,18 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_splits_tx ON transaction_splits(transaction_id);
             """
         )
+        sqlite_cols = {
+            str(r["name"]).lower()
+            for r in session.conn.execute("PRAGMA table_info(rooms)").fetchall()
+        }
+        if "owner_name" not in sqlite_cols:
+            session.conn.execute(
+                "ALTER TABLE rooms ADD COLUMN owner_name TEXT NOT NULL DEFAULT ''"
+            )
+        if "owner_token" not in sqlite_cols:
+            session.conn.execute(
+                "ALTER TABLE rooms ADD COLUMN owner_token TEXT NOT NULL DEFAULT ''"
+            )
 
 
 def split_amount_equally(total_cents: int, member_ids: list[int]) -> list[tuple[int, int]]:
@@ -353,12 +421,16 @@ def create_room(
     currency: str = "₹",
     initial_members: list[str] | None = None,
     code: str | None = None,
+    owner_name: str = "",
+    claim_owner: bool = False,
 ) -> dict[str, Any]:
     """Create a room and optionally seed initial squad members."""
     clean_name = name.strip()
     if not clean_name:
         raise ValueError("Room name cannot be empty.")
     clean_currency = (currency or "₹").strip()[:4] or "₹"
+    clean_owner_name = owner_name.strip()[:40]
+    owner_token = secrets.token_urlsafe(24) if claim_owner else ""
     now = utc_now_iso()
 
     with get_conn() as conn:
@@ -379,35 +451,69 @@ def create_room(
             else:
                 raise RuntimeError("Could not allocate a unique room code.")
 
-        conn.execute(
-            "INSERT INTO rooms (code, name, currency, created_at) VALUES (?, ?, ?, ?)",
-            (room_code, clean_name, clean_currency, now),
-        )
-
         members_to_add = initial_members or []
         seen_names: set[str] = set()
-        for idx, raw_member in enumerate(members_to_add):
+        clean_members: list[str] = []
+        for raw_member in members_to_add:
             m_name = raw_member.strip()
             if not m_name or m_name.lower() in seen_names:
                 continue
             seen_names.add(m_name.lower())
+            clean_members.append(m_name)
+
+        if not clean_owner_name and clean_members:
+            clean_owner_name = clean_members[0][:40]
+
+        conn.execute(
+            "INSERT INTO rooms (code, name, currency, owner_name, owner_token, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (room_code, clean_name, clean_currency, clean_owner_name, owner_token, now),
+        )
+
+        for idx, m_name in enumerate(clean_members):
             color = PLAYER_COLORS[idx % len(PLAYER_COLORS)]
             conn.execute(
                 "INSERT INTO members (room_code, name, color, created_at) VALUES (?, ?, ?, ?)",
                 (room_code, m_name, color, now),
             )
 
-    return get_room_row(room_code)  # type: ignore[return-value]
+    room_row = get_room_row(room_code)
+    assert room_row is not None
+    if owner_token:
+        room_row["owner_token"] = owner_token
+    return room_row
 
 
 def get_room_row(room_code: str) -> dict[str, Any] | None:
-    """Fetch basic room metadata."""
+    """Fetch basic room metadata (excluding secret owner token)."""
     with get_conn() as conn:
         row = conn.execute(
-            "SELECT code, name, currency, created_at FROM rooms WHERE code = ?",
+            "SELECT code, name, currency, owner_name, owner_token, created_at FROM rooms WHERE code = ?",
             (room_code.strip().upper(),),
         ).fetchone()
-        return dict(row) if row else None
+        if not row:
+            return None
+        data = dict(row)
+        has_lock = bool(data.pop("owner_token", ""))
+        data["has_owner_lock"] = has_lock
+        return data
+
+
+def is_room_owner(room_code: str, provided_token: str | None) -> bool:
+    """Return True if the room has no owner lock or the token matches the room creator."""
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT owner_token FROM rooms WHERE code = ?",
+            (room_code.strip().upper(),),
+        ).fetchone()
+        if not row:
+            raise LookupError(f"Room '{room_code}' not found.")
+        stored = str(row["owner_token"] or "")
+        if not stored:
+            return True
+        candidate = (provided_token or "").strip()
+        if not candidate:
+            return False
+        return secrets.compare_digest(stored, candidate)
 
 
 def list_rooms() -> list[dict[str, Any]]:
@@ -644,6 +750,7 @@ def list_transactions(
     tx_date: str | None = None,
     date_from: str | None = None,
     date_to: str | None = None,
+    month: str | None = None,
     member_id: int | None = None,
     category: str | None = None,
     tx_id: int | None = None,
@@ -667,6 +774,9 @@ def list_transactions(
     if tx_date:
         query += " AND t.tx_date = ?"
         params.append(tx_date)
+    if month and re.fullmatch(r"\d{4}-\d{2}", month.strip()):
+        query += " AND t.tx_date LIKE ?"
+        params.append(f"{month.strip()}-%")
     if date_from:
         query += " AND t.tx_date >= ?"
         params.append(date_from)

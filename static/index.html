@@ -157,6 +157,13 @@
       </div>
 
       <div class="hud-right">
+        <div id="ownerStatusWrap" class="owner-pill-wrap">
+          <span id="ownerBadge" class="tag-pill tag-green">OWNER</span>
+          <button type="button" id="ownerActionBtn" class="icon-mini-btn" title="Copy or enter Owner Key">
+            Owner Key
+          </button>
+        </div>
+
         <div id="wsStatusPill" class="ws-pill ws-connecting">
           <span class="pulse-dot"></span>
           <span id="wsStatusText">CONNECTING</span>
@@ -216,11 +223,8 @@
           <form id="txForm" class="stack-form">
             <div class="quick-presets" aria-label="Quick expense presets">
               <button type="button" class="preset-chip" data-title="Groceries" data-cat="Groceries">Groceries</button>
-              <button type="button" class="preset-chip" data-title="Milk & Water" data-cat="Food">Milk &amp; Water</button>
-              <button type="button" class="preset-chip" data-title="Dinner / Food" data-cat="Food">Dinner</button>
-              <button type="button" class="preset-chip" data-title="Electricity Bill" data-cat="Utilities">Electricity</button>
-              <button type="button" class="preset-chip" data-title="WiFi / Internet" data-cat="Utilities">WiFi</button>
-              <button type="button" class="preset-chip" data-title="Room Rent" data-cat="Rent">Rent</button>
+              <button type="button" class="preset-chip" data-title="Milk or curd" data-cat="Food">Milk or curd</button>
+              <button type="button" class="preset-chip" data-title="Water" data-cat="Food">Water</button>
             </div>
 
             <div class="two-col">
@@ -242,62 +246,21 @@
               </div>
             </div>
 
-            <div class="form-row">
-              <label for="txTitle">Description</label>
-              <input
-                id="txTitle"
-                type="text"
-                placeholder="What was spent for the flat?"
-                required
-                maxlength="120"
-              />
-            </div>
-
             <div class="two-col">
+              <div class="form-row">
+                <label for="txTitle">Description</label>
+                <input
+                  id="txTitle"
+                  type="text"
+                  placeholder="What was spent for the flat?"
+                  required
+                  maxlength="120"
+                />
+              </div>
               <div class="form-row">
                 <label for="txPaidBy">Paid By</label>
                 <select id="txPaidBy" required></select>
               </div>
-              <div class="form-row">
-                <label for="txCategory">Category</label>
-                <select id="txCategory">
-                  <option value="Groceries">Groceries</option>
-                  <option value="Food">Food &amp; Drinks</option>
-                  <option value="Utilities">Utilities</option>
-                  <option value="Rent">Rent</option>
-                  <option value="Supplies">Room Supplies</option>
-                  <option value="General" selected>General</option>
-                </select>
-              </div>
-            </div>
-
-            <!-- Split Selector -->
-            <div class="split-box">
-              <div class="split-header">
-                <label>Share / Split Between</label>
-                <div class="split-mode-tabs">
-                  <button type="button" id="splitEqualBtn" class="mode-tab active">Equal</button>
-                  <button type="button" id="splitCustomBtn" class="mode-tab">Custom</button>
-                </div>
-              </div>
-
-              <div id="equalSplitPanel">
-                <div class="split-actions">
-                  <button type="button" id="selectAllSplitBtn" class="link-btn">Select All</button>
-                  <span id="perPersonPreview" class="accent-text">₹0.00 / person</span>
-                </div>
-                <div id="equalSplitCheckboxes" class="split-chips"></div>
-              </div>
-
-              <div id="customSplitPanel" class="hidden">
-                <div id="customSplitInputs" class="custom-split-list"></div>
-                <div id="customSplitRemaining" class="split-remaining">Remaining: ₹0.00</div>
-              </div>
-            </div>
-
-            <div class="form-row">
-              <label for="txNotes">Note (Optional)</label>
-              <input id="txNotes" type="text" placeholder="Receipt info or remarks..." maxlength="300" />
             </div>
 
             <button type="submit" class="btn btn-primary btn-lg">
@@ -316,19 +279,6 @@
           </div>
           <div id="settlementList" class="settlement-list"></div>
         </section>
-
-        <!-- Live Room Activity Kill-Feed -->
-        <section class="card tactical-card">
-          <div class="card-header-row">
-            <div>
-              <span class="tag-pill tag-cyan">LIVE FEED</span>
-              <h2>Flat Activity</h2>
-            </div>
-          </div>
-          <ul id="activityFeed" class="activity-feed">
-            <li class="muted-text">Waiting for live events...</li>
-          </ul>
-        </section>
       </aside>
 
       <!-- Right Column: Daily Transaction Report -->
@@ -338,10 +288,6 @@
           <div class="kpi-card">
             <span class="kpi-label">TOTAL FLAT SPEND</span>
             <strong id="kpiTotalSpend" class="kpi-value">₹0.00</strong>
-          </div>
-          <div class="kpi-card">
-            <span class="kpi-label">ACTIVE DAYS</span>
-            <strong id="kpiActiveDays" class="kpi-value">0</strong>
           </div>
           <div class="kpi-card">
             <span class="kpi-label">ENTRIES SHOWN</span>
@@ -355,6 +301,10 @@
 
         <!-- Report Filters -->
         <div class="card filter-bar">
+          <div class="filter-field">
+            <label for="filterMonth">Month</label>
+            <input id="filterMonth" type="month" />
+          </div>
           <div class="filter-field">
             <label for="filterFrom">From</label>
             <input id="filterFrom" type="date" />
@@ -389,6 +339,24 @@
 
         <!-- Daily Grouped Report -->
         <div id="dailyReportContainer" class="daily-report-list"></div>
+
+        <!-- Bottom Total Spend Till Now -->
+        <section id="totalSpendFooter" class="card tactical-card total-spend-footer">
+          <div class="total-spend-block">
+            <span class="kpi-label">TOTAL SPEND TILL NOW</span>
+            <strong id="footerTotalSpendTillNow" class="total-spend-amount">₹0.00</strong>
+          </div>
+          <div class="total-spend-meta">
+            <div id="footerFilteredWrap" class="total-spend-sub hidden">
+              <span>Selected / Filtered Spend:</span>
+              <strong id="footerFilteredSpend">₹0.00</strong>
+            </div>
+            <div class="total-spend-sub">
+              <span>Total Recorded Entries:</span>
+              <strong id="footerTotalEntries">0</strong>
+            </div>
+          </div>
+        </section>
       </section>
     </main>
   </div>

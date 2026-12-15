@@ -68,6 +68,36 @@
     return { label: pretty, sub: isoDate };
   }
 
+  function formatFlatTitle(raw) {
+    const trimmed = String(raw || "").trim();
+    if (!trimmed) return "Flat";
+    if (/^flat\b/i.test(trimmed)) return trimmed;
+    if (/^[a-z0-9-]+$/i.test(trimmed)) return `Flat ${trimmed}`;
+    return trimmed;
+  }
+
+  function syncHeroFlatPreview() {
+    const input = $("roomNameInput");
+    const prefixEl = $("heroFlatPrefix");
+    const numberEl = $("heroFlatNumber");
+    if (!input || !prefixEl || !numberEl) return;
+
+    const trimmed = input.value.trim();
+    if (!trimmed) {
+      prefixEl.textContent = "FLAT ";
+      numberEl.textContent = "NUMBER";
+      return;
+    }
+    if (/^flat\b[\s:-]*/i.test(trimmed)) {
+      const rest = trimmed.replace(/^flat\b[\s:-]*/i, "").trim();
+      prefixEl.textContent = "FLAT ";
+      numberEl.textContent = (rest || "NUMBER").toUpperCase();
+      return;
+    }
+    prefixEl.textContent = "FLAT ";
+    numberEl.textContent = trimmed.toUpperCase();
+  }
+
   function initials(name) {
     const parts = String(name || "?").trim().split(/\s+/);
     if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
@@ -129,7 +159,7 @@
       const data = await apiRequest("/api/rooms");
       const list = data.rooms || [];
       if (!list.length) {
-        container.innerHTML = `<p class="muted-text">No rooms stored in database yet.</p>`;
+        container.innerHTML = `<p class="muted-text">No flats stored in database yet.</p>`;
         return;
       }
       container.innerHTML = list
@@ -291,9 +321,9 @@
 
       applySnapshot(snap);
       connectWebSocket();
-      pushActivity(`Entered Room #${state.roomCode} (${snap.room.name})`);
+      pushActivity(`Entered ${formatFlatTitle(snap.room.name)} (#${state.roomCode})`);
     } catch (err) {
-      showToast(err.message || "Could not join room.", "error");
+      showToast(err.message || "Could not join flat.", "error");
     }
   }
 
@@ -320,6 +350,8 @@
 
     $("roomView").classList.add("hidden");
     $("lobbyView").classList.remove("hidden");
+    document.title = "SQUADFLAT // Live Daily Flat Expense Tracker";
+    syncHeroFlatPreview();
     renderRecentRooms();
   }
 
@@ -459,8 +491,10 @@
     const { room, members, online_members, summary, balances, settlements, daily_report } = snap;
     const currency = room.currency || "₹";
 
-    $("hudRoomName").textContent = room.name;
+    const displayTitle = formatFlatTitle(room.name);
+    $("hudRoomName").textContent = displayTitle;
     $("hudRoomCode").textContent = room.code;
+    document.title = `${displayTitle} // Live Daily Flat Expense Tracker`;
     document.querySelectorAll(".curr-sym").forEach((el) => {
       el.textContent = currency;
     });
@@ -686,7 +720,7 @@
         <div class="settlement-row">
           <div class="settlement-flow">
             <strong style="color:${escapeHtml(s.from_color)}">${escapeHtml(s.from_name)}</strong>
-            <span> pays </span>
+            <span class="settlement-arrow">→</span>
             <strong style="color:${escapeHtml(s.to_color)}">${escapeHtml(s.to_name)}</strong>
             <div class="settlement-amt">${formatMoney(s.amount, currency)}</div>
           </div>
@@ -739,7 +773,7 @@
       container.innerHTML = `
         <div class="empty-state">
           <h3>No transactions recorded yet</h3>
-          <p>Use <strong>Log Daily Spend</strong> on the left to drop your first room expense. Everyone connected to this room will see it live!</p>
+          <p>Use <strong>Log Daily Spend</strong> on the left to drop your first flat expense. Everyone connected to this flat will see it live!</p>
         </div>`;
       return;
     }
@@ -759,6 +793,9 @@
         const txRows = day.transactions
           .map((tx) => {
             const isSettle = tx.tx_type === "settlement";
+            const catClass = isSettle
+              ? "settle-badge"
+              : `cat-${String(tx.category || "general").toLowerCase().replace(/[^a-z0-9]/g, "")}`;
             const splitText = (tx.splits || [])
               .map((sp) => `${sp.member_name}: ${formatMoney(sp.share_amount, currency)}`)
               .join(" • ");
@@ -773,7 +810,7 @@
                 <div class="tx-main">
                   <div class="tx-title-line">
                     <span class="tx-title">${escapeHtml(tx.title)}</span>
-                    <span class="cat-badge ${isSettle ? "settle-badge" : ""}">
+                    <span class="cat-badge ${catClass}">
                       ${isSettle ? "SETTLEMENT" : escapeHtml(tx.category)}
                     </span>
                   </div>
@@ -788,8 +825,9 @@
                   class="tx-delete-btn"
                   data-tx-id="${tx.id}"
                   title="Delete entry"
+                  aria-label="Delete entry"
                 >
-                  Delete
+                  <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path><path d="M10 11v6"></path><path d="M14 11v6"></path></svg>
                 </button>
               </div>`;
           })
@@ -837,9 +875,11 @@
       }
     });
 
+    $("roomNameInput").addEventListener("input", syncHeroFlatPreview);
+
     $("createRoomForm").addEventListener("submit", async (e) => {
       e.preventDefault();
-      const name = $("roomNameInput").value.trim();
+      const name = formatFlatTitle($("roomNameInput").value);
       const currency = $("currencySelect").value;
       const code = $("customCodeInput").value.trim().toUpperCase() || null;
 
@@ -853,7 +893,7 @@
             code,
           }),
         });
-        showToast(`Room #${snap.room.code} created!`, "success");
+        showToast(`${formatFlatTitle(snap.room.name)} (#${snap.room.code}) created!`, "success");
         await enterRoom(snap.room.code);
       } catch (err) {
         showToast(err.message, "error");
@@ -875,9 +915,9 @@
       if (!state.roomCode) return;
       try {
         await navigator.clipboard.writeText(state.roomCode);
-        showToast(`Copied Room ID: ${state.roomCode}`, "success");
+        showToast(`Copied Flat Code: ${state.roomCode}`, "success");
       } catch {
-        showToast(`Room ID: ${state.roomCode}`);
+        showToast(`Flat Code: ${state.roomCode}`);
       }
     });
 
@@ -886,7 +926,7 @@
       const link = `${window.location.origin}/?room=${state.roomCode}`;
       try {
         await navigator.clipboard.writeText(link);
-        showToast("Shareable room link copied!", "success");
+        showToast("Shareable flat link copied!", "success");
       } catch {
         showToast(link);
       }
@@ -927,6 +967,8 @@
 
     document.querySelectorAll(".preset-chip").forEach((chip) => {
       chip.addEventListener("click", () => {
+        document.querySelectorAll(".preset-chip").forEach((c) => c.classList.remove("active"));
+        chip.classList.add("active");
         $("txTitle").value = chip.dataset.title || "";
         $("txCategory").value = chip.dataset.cat || "General";
         $("txAmount").focus();
@@ -1017,6 +1059,7 @@
         $("txAmount").value = "";
         $("txTitle").value = "";
         $("txNotes").value = "";
+        document.querySelectorAll(".preset-chip").forEach((c) => c.classList.remove("active"));
         $("customSplitInputs")
           .querySelectorAll("input[data-custom-id]")
           .forEach((inp) => {
@@ -1058,6 +1101,7 @@
   }
 
   // Boot
+  syncHeroFlatPreview();
   renderLobbyMembers();
   renderRecentRooms();
   bindEvents();

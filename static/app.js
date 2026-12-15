@@ -686,7 +686,7 @@
         <div class="settlement-row">
           <div class="settlement-flow">
             <strong style="color:${escapeHtml(s.from_color)}">${escapeHtml(s.from_name)}</strong>
-            <span> pays </span>
+            <span class="settlement-arrow">→</span>
             <strong style="color:${escapeHtml(s.to_color)}">${escapeHtml(s.to_name)}</strong>
             <div class="settlement-amt">${formatMoney(s.amount, currency)}</div>
           </div>
@@ -759,6 +759,9 @@
         const txRows = day.transactions
           .map((tx) => {
             const isSettle = tx.tx_type === "settlement";
+            const catClass = isSettle
+              ? "settle-badge"
+              : `cat-${String(tx.category || "general").toLowerCase().replace(/[^a-z0-9]/g, "")}`;
             const splitText = (tx.splits || [])
               .map((sp) => `${sp.member_name}: ${formatMoney(sp.share_amount, currency)}`)
               .join(" • ");
@@ -773,7 +776,7 @@
                 <div class="tx-main">
                   <div class="tx-title-line">
                     <span class="tx-title">${escapeHtml(tx.title)}</span>
-                    <span class="cat-badge ${isSettle ? "settle-badge" : ""}">
+                    <span class="cat-badge ${catClass}">
                       ${isSettle ? "SETTLEMENT" : escapeHtml(tx.category)}
                     </span>
                   </div>
@@ -788,8 +791,9 @@
                   class="tx-delete-btn"
                   data-tx-id="${tx.id}"
                   title="Delete entry"
+                  aria-label="Delete entry"
                 >
-                  Delete
+                  <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path><path d="M10 11v6"></path><path d="M14 11v6"></path></svg>
                 </button>
               </div>`;
           })
@@ -927,6 +931,8 @@
 
     document.querySelectorAll(".preset-chip").forEach((chip) => {
       chip.addEventListener("click", () => {
+        document.querySelectorAll(".preset-chip").forEach((c) => c.classList.remove("active"));
+        chip.classList.add("active");
         $("txTitle").value = chip.dataset.title || "";
         $("txCategory").value = chip.dataset.cat || "General";
         $("txAmount").focus();
@@ -1017,6 +1023,7 @@
         $("txAmount").value = "";
         $("txTitle").value = "";
         $("txNotes").value = "";
+        document.querySelectorAll(".preset-chip").forEach((c) => c.classList.remove("active"));
         $("customSplitInputs")
           .querySelectorAll("input[data-custom-id]")
           .forEach((inp) => {

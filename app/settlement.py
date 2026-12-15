@@ -179,14 +179,21 @@ def build_room_snapshot(
     online_members: list[str] | None = None,
     date_from: str | None = None,
     date_to: str | None = None,
+    month: str | None = None,
     member_id: int | None = None,
     category: str | None = None,
+    is_owner: bool | None = None,
 ) -> dict[str, Any]:
     """Assemble full room state (balances use all transactions; report respects filters)."""
     code = room_code.strip().upper()
     room = database.get_room_row(code)
     if not room:
         raise LookupError(f"Room '{code}' not found.")
+
+    room_out = dict(room)
+    room_out["is_owner"] = (
+        bool(is_owner) if is_owner is not None else (not room.get("has_owner_lock", False))
+    )
 
     members = database.list_members(code)
     all_transactions = database.list_transactions(code)
@@ -195,10 +202,11 @@ def build_room_snapshot(
             code,
             date_from=date_from,
             date_to=date_to,
+            month=month,
             member_id=member_id,
             category=category,
         )
-        if any(v is not None and v != "" for v in (date_from, date_to, member_id, category))
+        if any(v is not None and v != "" for v in (date_from, date_to, month, member_id, category))
         else all_transactions
     )
 
@@ -216,7 +224,7 @@ def build_room_snapshot(
     )
 
     return {
-        "room": room,
+        "room": room_out,
         "members": members,
         "online_members": sorted(set(online_members or []), key=str.lower),
         "summary": {

@@ -1250,9 +1250,19 @@ input:focus, select:focus {
 }
 
 /* KPI Strip */
+.owner-pill-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: rgba(9, 13, 22, 0.55);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 3px 6px;
+}
+
 .kpi-strip {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(3, 1fr);
   gap: 12px;
 }
 
@@ -1305,7 +1315,7 @@ input:focus, select:focus {
 /* Filter Bar */
 .filter-bar {
   display: grid;
-  grid-template-columns: repeat(4, 1fr) auto;
+  grid-template-columns: repeat(5, minmax(0, 1fr)) auto;
   gap: 11px;
   align-items: end;
   padding: 15px 18px;
@@ -1569,6 +1579,57 @@ input:focus, select:focus {
   line-height: 1.55;
 }
 
+/* Bottom Total Spend Till Now Footer */
+.total-spend-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 16px;
+  padding: 18px 22px;
+  border-color: rgba(245, 166, 35, 0.28);
+}
+
+.total-spend-block {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.total-spend-amount {
+  font-family: var(--font-display);
+  font-size: 1.75rem;
+  font-weight: 800;
+  color: var(--amber-bright);
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+}
+
+.total-spend-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 14px;
+}
+
+.total-spend-sub {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: rgba(9, 13, 22, 0.62);
+  border: 1px solid var(--border-subtle);
+  font-size: 0.82rem;
+  color: var(--text-secondary);
+}
+
+.total-spend-sub strong {
+  font-family: var(--font-mono);
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
 /* Toasts */
 .toast-container {
   position: fixed;
@@ -1631,7 +1692,7 @@ input:focus, select:focus {
     grid-template-columns: 1fr;
   }
   .kpi-strip {
-    grid-template-columns: repeat(2, 1fr);
+    grid-template-columns: 1fr;
   }
   .filter-bar {
     grid-template-columns: 1fr 1fr;

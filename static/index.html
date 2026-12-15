@@ -3,7 +3,13 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>SQUADROOM // Live Daily Room Expense Tracker</title>
+  <title>SQUADFLAT // Live Daily Flat Expense Tracker</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700;800&family=Space+Grotesk:wght@600;700;800&display=swap"
+    rel="stylesheet"
+  />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -19,28 +25,28 @@
         <span class="pulse-dot"></span>
         <span>LIVE SQUAD EXPENSE LOBBY</span>
       </div>
-      <h1>SQUAD<span class="accent">ROOM</span></h1>
+      <h1 id="lobbyHeroTitle"><span id="heroFlatPrefix">FLAT </span><span id="heroFlatNumber" class="accent">101</span></h1>
       <p class="subtitle">
-        Drop into a shared custom room with your roommates. Log daily room expenses,
+        Drop into a shared flat ledger with your flatmates. Log daily flat expenses,
         split fairly across any squad size, and watch every rupee update live for everyone.
       </p>
     </header>
 
     <section class="lobby-grid">
-      <!-- Create Room Card -->
+      <!-- Create Flat Card -->
       <div class="card tactical-card">
         <div class="card-header">
-          <span class="tag-pill tag-amber">HOST ROOM</span>
-          <h2>Create New Squad Room</h2>
+          <span class="tag-pill tag-amber">HOST FLAT</span>
+          <h2>Create New Flat</h2>
         </div>
         <form id="createRoomForm" class="stack-form">
           <div class="form-row">
-            <label for="roomNameInput">Room Name</label>
+            <label for="roomNameInput">Flat Number</label>
             <input
               id="roomNameInput"
               type="text"
-              placeholder="e.g. Flat 402 Squad"
-              value="Room 101 Squad"
+              placeholder="e.g. 402 or Flat 402"
+              value="101"
               required
               maxlength="60"
             />
@@ -58,7 +64,7 @@
               </select>
             </div>
             <div class="form-row">
-              <label for="customCodeInput">Room ID (Optional)</label>
+              <label for="customCodeInput">Flat Code (Optional)</label>
               <input
                 id="customCodeInput"
                 type="text"
@@ -86,20 +92,20 @@
           </div>
 
           <button type="submit" class="btn btn-primary btn-lg">
-            CREATE &amp; ENTER ROOM
+            CREATE &amp; ENTER FLAT
           </button>
         </form>
       </div>
 
-      <!-- Join Room Card -->
+      <!-- Join Flat Card -->
       <div class="card tactical-card">
         <div class="card-header">
-          <span class="tag-pill tag-green">JOIN SQUAD</span>
-          <h2>Enter Room ID</h2>
+          <span class="tag-pill tag-green">JOIN FLAT</span>
+          <h2>Enter Flat Code</h2>
         </div>
         <form id="joinRoomForm" class="stack-form">
           <div class="form-row">
-            <label for="joinCodeInput">Custom Room Code</label>
+            <label for="joinCodeInput">Custom Flat Code</label>
             <input
               id="joinCodeInput"
               type="text"
@@ -110,17 +116,17 @@
             />
           </div>
           <button type="submit" class="btn btn-emerald btn-lg">
-            JOIN LIVE ROOM
+            JOIN LIVE FLAT
           </button>
         </form>
 
         <div class="recent-section">
           <div class="recent-header">
-            <span>SAVED ROOMS (DATABASE)</span>
+            <span>SAVED FLATS (DATABASE)</span>
             <button type="button" id="refreshRoomsBtn" class="link-btn">Refresh</button>
           </div>
           <div id="recentRoomsList" class="recent-list">
-            <p class="muted-text">Loading rooms from database...</p>
+            <p class="muted-text">Loading flats from database...</p>
           </div>
         </div>
       </div>
@@ -132,16 +138,18 @@
     <!-- Top Tactical HUD -->
     <header class="hud-bar">
       <div class="hud-left">
-        <div class="hud-logo">SQUAD<span class="accent">ROOM</span></div>
+        <div class="hud-logo">SQUAD<span class="accent">FLAT</span></div>
         <div class="room-title-wrap">
-          <h1 id="hudRoomName">Room</h1>
+          <h1 id="hudRoomName">Flat</h1>
           <div class="room-code-pill">
-            <span>ID:</span>
+            <span>CODE:</span>
             <strong id="hudRoomCode">------</strong>
-            <button type="button" id="copyCodeBtn" class="icon-mini-btn" title="Copy Room Code">
+            <button type="button" id="copyCodeBtn" class="icon-mini-btn" title="Copy Flat Code">
+              <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
               Copy
             </button>
             <button type="button" id="copyLinkBtn" class="icon-mini-btn" title="Copy Shareable Link">
+              <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path></svg>
               Link
             </button>
           </div>
@@ -160,10 +168,12 @@
         </label>
 
         <button type="button" id="exportCsvBtn" class="btn btn-secondary btn-sm">
+          <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
           Export CSV
         </button>
         <button type="button" id="leaveRoomBtn" class="btn btn-ghost btn-sm">
-          Switch Room
+          <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path><polyline points="16 17 21 12 16 7"></polyline><line x1="21" y1="12" x2="9" y2="12"></line></svg>
+          Switch Flat
         </button>
       </div>
     </header>
@@ -237,7 +247,7 @@
               <input
                 id="txTitle"
                 type="text"
-                placeholder="What was spent for the room?"
+                placeholder="What was spent for the flat?"
                 required
                 maxlength="120"
               />
@@ -291,7 +301,7 @@
             </div>
 
             <button type="submit" class="btn btn-primary btn-lg">
-              BROADCAST TO ROOM
+              BROADCAST TO FLAT
             </button>
           </form>
         </section>
@@ -312,7 +322,7 @@
           <div class="card-header-row">
             <div>
               <span class="tag-pill tag-cyan">LIVE FEED</span>
-              <h2>Room Activity</h2>
+              <h2>Flat Activity</h2>
             </div>
           </div>
           <ul id="activityFeed" class="activity-feed">
@@ -326,7 +336,7 @@
         <!-- KPI Summary -->
         <div class="kpi-strip">
           <div class="kpi-card">
-            <span class="kpi-label">TOTAL ROOM SPEND</span>
+            <span class="kpi-label">TOTAL FLAT SPEND</span>
             <strong id="kpiTotalSpend" class="kpi-value">₹0.00</strong>
           </div>
           <div class="kpi-card">

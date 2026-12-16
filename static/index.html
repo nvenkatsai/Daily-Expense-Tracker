@@ -9,8 +9,58 @@
   <link
     href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700;800&family=Space+Grotesk:wght@600;700;800&display=swap"
     rel="stylesheet"
+    media="print"
+    onload="this.media='all'"
   />
+  <noscript>
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700;800&family=Space+Grotesk:wght@600;700;800&display=swap"
+      rel="stylesheet"
+    />
+  </noscript>
   <link rel="stylesheet" href="/static/styles.css" />
+  <script>
+    (() => {
+      try {
+        const params = new URLSearchParams(window.location.search);
+        const room = (params.get("room") || localStorage.getItem("squadroom_last_room") || "").trim().toUpperCase();
+        let devId = localStorage.getItem("squadroom_device_id");
+        if (!devId) {
+          devId = (typeof crypto !== "undefined" && crypto.randomUUID)
+            ? crypto.randomUUID()
+            : ("dev-" + Date.now() + "-" + Math.random().toString(36).slice(2, 10));
+          localStorage.setItem("squadroom_device_id", devId);
+        }
+        if (room) {
+          document.documentElement.classList.add("boot-to-room");
+          const ownerToken = localStorage.getItem("squadroom_owner_" + room) || "";
+          const headers = { "Content-Type": "application/json", "X-Device-Id": devId };
+          if (ownerToken) headers["X-Owner-Token"] = ownerToken;
+          window.__PREFETCH_ROOM__ = {
+            code: room,
+            promise: fetch("/api/rooms/" + encodeURIComponent(room), { headers }).then(async (res) => {
+              const data = await res.json().catch(() => ({}));
+              if (!res.ok) {
+                const err = new Error(data.detail || ("Request failed (" + res.status + ")"));
+                err.status = res.status;
+                err.data = data;
+                throw err;
+              }
+              return data;
+            }),
+          };
+        } else {
+          window.__PREFETCH_ROOMS__ = fetch("/api/rooms", {
+            headers: { "Content-Type": "application/json", "X-Device-Id": devId },
+          }).then(async (res) => {
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) throw new Error(data.detail || "Failed");
+            return data;
+          });
+        }
+      } catch {}
+    })();
+  </script>
 </head>
 <body>
   <div class="bg-grid" aria-hidden="true"></div>
@@ -129,6 +179,53 @@
             <p class="muted-text">Loading flats from database...</p>
           </div>
         </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- FIRST-TIME JOIN APPROVAL GATE -->
+  <main id="approvalGateView" class="approval-shell hidden">
+    <section class="card tactical-card approval-card">
+      <div class="card-header">
+        <span class="tag-pill tag-amber">ADMIN APPROVAL REQUIRED</span>
+        <h2 id="gateRoomName">Flat</h2>
+        <p class="muted-text" style="margin:6px 0 0;">
+          Flat Code: <strong id="gateRoomCode" class="recent-code">------</strong>
+        </p>
+      </div>
+
+      <p class="gate-copy">
+        First-time entry requires the Flat Admin's approval. Once approved, this device logs right in automatically every time.
+      </p>
+
+      <form id="joinRequestForm" class="stack-form">
+        <div class="form-row">
+          <label for="gatePlayerName">Your Name</label>
+          <input
+            id="gatePlayerName"
+            type="text"
+            placeholder="Enter your name (e.g. Rahul)"
+            required
+            maxlength="40"
+          />
+        </div>
+        <button type="submit" id="requestApprovalBtn" class="btn btn-primary btn-lg">
+          REQUEST ADMIN APPROVAL
+        </button>
+      </form>
+
+      <div id="gatePendingBanner" class="gate-status-box hidden">
+        <span class="pulse-dot"></span>
+        <span id="gatePendingText">Waiting for Admin approval... checking automatically.</span>
+      </div>
+
+      <div class="gate-footer-actions">
+        <button type="button" id="gateBackBtn" class="btn btn-ghost btn-sm">
+          Back to Lobby
+        </button>
+        <button type="button" id="gateAdminUnlockBtn" class="link-btn">
+          I am the Admin (Enter Owner Key)
+        </button>
       </div>
     </section>
   </main>
@@ -279,6 +376,17 @@
           </div>
           <div id="settlementList" class="settlement-list"></div>
         </section>
+
+        <!-- Admin Approvals & Roommate Access (Owner Only) -->
+        <section id="adminRequestsCard" class="card tactical-card hidden">
+          <div class="card-header-row">
+            <div>
+              <span class="tag-pill tag-amber">ADMIN APPROVALS</span>
+              <h2>Join Requests &amp; Access</h2>
+            </div>
+          </div>
+          <div id="joinRequestsList" class="requests-list"></div>
+        </section>
       </aside>
 
       <!-- Right Column: Daily Transaction Report -->
@@ -361,6 +469,6 @@
     </main>
   </div>
 
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js" defer></script>
 </body>
 </html>

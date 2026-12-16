@@ -320,6 +320,36 @@ class SquadRoomAppTest(unittest.TestCase):
             css = vc.get("/static/styles.css")
             self.assertEqual(css.status_code, 200)
 
+            # Simulate Vercel cold start with VERCEL=1: ws_supported is False and GET /api/rooms auto-initializes if empty
+            import app.main as app_main
+            prev_v2 = os.environ.get("VERCEL")
+            prev_init = app_main._initialized_target
+            with tempfile.TemporaryDirectory() as cold_dir:
+                prev_sq = os.environ.get("SQUAD_DB_PATH")
+                try:
+                    os.environ["VERCEL"] = "1"
+                    os.environ["SQUAD_DB_PATH"] = str(Path(cold_dir) / "cold.db")
+                    app_main._initialized_target = None
+                    rooms_cold = vc.get("/api/rooms")
+                    self.assertEqual(rooms_cold.status_code, 200)
+                    self.assertEqual(rooms_cold.json()["rooms"], [])
+                    created = vc.post(
+                        "/api/rooms",
+                        json={"name": "Vercel Flat", "members": ["A", "B"], "code": "VCL1"},
+                    )
+                    self.assertEqual(created.status_code, 201)
+                    self.assertFalse(created.json()["ws_supported"])
+                finally:
+                    app_main._initialized_target = prev_init
+                    if prev_sq is None:
+                        os.environ.pop("SQUAD_DB_PATH", None)
+                    else:
+                        os.environ["SQUAD_DB_PATH"] = prev_sq
+                    if prev_v2 is None:
+                        os.environ.pop("VERCEL", None)
+                    else:
+                        os.environ["VERCEL"] = prev_v2
+
     def test_owner_access_control_and_month_filter(self) -> None:
         create_res = self.client.post(
             "/api/rooms",
@@ -434,12 +464,108 @@ class SquadRoomAppTest(unittest.TestCase):
         self.assertEqual(dec_snap["summary"]["filtered_count"], 1)
         self.assertEqual(dec_snap["daily_report"][0]["date"], "2026-12-05")
 
+        # Date range, category, and member filters work together while preserving all-time total
+        cat_snap = self.client.get(
+            f"/api/rooms/OWN402?date_from=2026-11-01&date_to=2026-11-30&category=groceries&member_id={members['Owner A']}"
+        ).json()
+        self.assertEqual(cat_snap["summary"]["total_expense"], 200.0)
+        self.assertEqual(cat_snap["summary"]["filtered_expense"], 120.0)
+        self.assertEqual(cat_snap["summary"]["filtered_count"], 1)
+        self.assertEqual(cat_snap["transactions"][0]["title"], "Groceries")
+
         # Owner can delete transactions
         del_tx_ok = self.client.delete(
             f"/api/rooms/OWN402/transactions/{tx_nov_id}",
             headers={"X-Owner-Token": owner_token},
         )
         self.assertEqual(del_tx_ok.status_code, 200)
+
+    def test_first_time_join_approval_and_force_remove_member(self) -> None:
+        create_res = self.client.post(
+            "/api/rooms",
+            json={
+                "name": "Flat 101",
+                "members": ["Admin"],
+                "code": "APP101",
+                "owner_name": "Admin",
+                "claim_owner": True,
+                "require_approval": True,
+            },
+        )
+        self.assertEqual(create_res.status_code, 201)
+        owner_token = create_res.json()["owner_token"]
+
+        # Unapproved roommate gets 403 not_requested
+        denied = self.client.get("/api/rooms/APP101", headers={"X-Device-Id": "dev-rahul"})
+        self.assertEqual(denied.status_code, 403)
+        self.assertEqual(denied.json()["access_status"], "not_requested")
+
+        # Roommate submits 1st-time join request
+        req_res = self.client.post(
+            "/api/rooms/APP101/join-requests",
+            json={"device_id": "dev-rahul", "name": "Rahul"},
+        )
+        self.assertEqual(req_res.status_code, 201)
+        req_id = req_res.json()["request"]["id"]
+        self.assertEqual(req_res.json()["access_status"], "pending")
+
+        # Still 403 pending until admin approves
+        pending = self.client.get("/api/rooms/APP101", headers={"X-Device-Id": "dev-rahul"})
+        self.assertEqual(pending.status_code, 403)
+        self.assertEqual(pending.json()["access_status"], "pending")
+
+        # Non-owner cannot approve
+        bad_approve = self.client.post(f"/api/rooms/APP101/join-requests/{req_id}/approve")
+        self.assertEqual(bad_approve.status_code, 403)
+
+        # Admin sees request in snapshot and approves it
+        admin_snap = self.client.get(
+            "/api/rooms/APP101", headers={"X-Owner-Token": owner_token}
+        ).json()
+        self.assertEqual(len(admin_snap["join_requests"]), 1)
+        self.assertEqual(admin_snap["join_requests"][0]["requester_name"], "Rahul")
+
+        approve_res = self.client.post(
+            f"/api/rooms/APP101/join-requests/{req_id}/approve",
+            headers={"X-Owner-Token": owner_token},
+        )
+        self.assertEqual(approve_res.status_code, 200)
+        rahul_member = next(
+            m for m in approve_res.json()["snapshot"]["members"] if m["name"] == "Rahul"
+        )
+
+        # Approved device can now log in every time and add expenses
+        allowed = self.client.get("/api/rooms/APP101", headers={"X-Device-Id": "dev-rahul"})
+        self.assertEqual(allowed.status_code, 200)
+
+        tx_res = self.client.post(
+            "/api/rooms/APP101/transactions",
+            headers={"X-Device-Id": "dev-rahul"},
+            json={
+                "paid_by_member_id": rahul_member["id"],
+                "title": "Water",
+                "amount": 40.0,
+                "tx_date": "2026-12-15",
+            },
+        )
+        self.assertEqual(tx_res.status_code, 201)
+
+        # Removing Rahul without force fails (400), with force=true succeeds (200) and revokes access
+        no_force = self.client.delete(
+            f"/api/rooms/APP101/members/{rahul_member['id']}",
+            headers={"X-Owner-Token": owner_token},
+        )
+        self.assertEqual(no_force.status_code, 400)
+
+        forced = self.client.delete(
+            f"/api/rooms/APP101/members/{rahul_member['id']}?force=true",
+            headers={"X-Owner-Token": owner_token},
+        )
+        self.assertEqual(forced.status_code, 200)
+        after_remove = self.client.get(
+            "/api/rooms/APP101", headers={"X-Device-Id": "dev-rahul"}
+        )
+        self.assertEqual(after_remove.status_code, 403)
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
 import os
@@ -13,6 +14,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -44,6 +46,12 @@ class CreateRoomRequest(BaseModel):
     code: str | None = Field(default=None, max_length=12)
     owner_name: str = Field(default="", max_length=40)
     claim_owner: bool = False
+    require_approval: bool = False
+
+
+class JoinRequestBody(BaseModel):
+    device_id: str = Field(..., min_length=1, max_length=64)
+    name: str = Field(..., min_length=1, max_length=40)
 
 
 class AddMemberRequest(BaseModel):
@@ -69,6 +77,9 @@ class RoomConnectionManager:
 
     def __init__(self) -> None:
         self._rooms: dict[str, dict[WebSocket, str]] = defaultdict(dict)
+
+    def has_connections(self, room_code: str) -> bool:
+        return bool(self._rooms.get(room_code.strip().upper()))
 
     def online_players(self, room_code: str) -> list[str]:
         code = room_code.strip().upper()
@@ -100,18 +111,20 @@ class RoomConnectionManager:
         room_code: str,
         event: str,
         payload: dict[str, Any] | None = None,
-    ) -> None:
+        snapshot: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
         code = room_code.strip().upper()
         room_conns = self._rooms.get(code)
         if not room_conns:
-            return
+            return None
 
-        try:
-            snapshot = settlement.build_room_snapshot(
-                code, online_members=self.online_players(code)
-            )
-        except LookupError:
-            return
+        if snapshot is None:
+            try:
+                snapshot = settlement.build_room_snapshot(
+                    code, online_members=self.online_players(code)
+                )
+            except LookupError:
+                return None
 
         message = {
             "event": event,
@@ -128,6 +141,8 @@ class RoomConnectionManager:
 
         for ws in stale:
             self.disconnect(code, ws)
+
+        return snapshot
 
 
 manager = RoomConnectionManager()
@@ -150,25 +165,45 @@ def ensure_db_initialized() -> None:
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    # DB initialization happens lazily in db_init_middleware / /api/health
-    # so cold starts never block serving static HTML.
+    # Serverless-friendly lifespan: never block cold starts with DB DDL.
     yield
 
 
+class _RequestScopeMiddleware:
+    """Pure ASGI middleware to share one DB connection across queries in an API call."""
+
+    def __init__(self, app_asgi: Any) -> None:
+        self.app = app_asgi
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") == "http" and str(scope.get("path", "")).startswith("/api/"):
+            with database.request_connection_scope():
+                await self.app(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
 app = FastAPI(title="SquadRoom Daily Expense Tracker", lifespan=lifespan)
+app.add_middleware(GZipMiddleware, minimum_size=500)
+app.add_middleware(_RequestScopeMiddleware)
 
 
-@app.middleware("http")
-async def db_init_middleware(request: Request, call_next: Any) -> Any:
-    if request.url.path.startswith("/api/") and request.url.path != "/api/health":
-        try:
+def _run_with_schema_retry(fn: Any) -> Any:
+    """Execute a read/idempotent DB operation, initializing schema only if missing."""
+    try:
+        return fn()
+    except Exception as exc:
+        if database.is_missing_schema_error(exc):
             ensure_db_initialized()
-        except Exception as exc:
-            return JSONResponse(
-                status_code=500,
-                content={"detail": f"Database connection failed: {exc}"},
-            )
-    return await call_next(request)
+            return fn()
+        raise
+
+
+def _db_target_label() -> str:
+    mysql_cfg = database.get_mysql_config()
+    if mysql_cfg is not None:
+        return f"{mysql_cfg['host']}:{mysql_cfg['port']}/{mysql_cfg['database']} ssl={bool(mysql_cfg.get('ssl'))}"
+    return f"sqlite:{database.get_db_path()}"
 
 
 if STATIC_DIR.exists():
@@ -183,7 +218,7 @@ async def index() -> FileResponse:
 
 
 @app.get("/api/health")
-async def health() -> JSONResponse:
+def health() -> JSONResponse:
     """Basic health check with live database status."""
     try:
         ensure_db_initialized()
@@ -191,15 +226,23 @@ async def health() -> JSONResponse:
     except Exception as exc:
         return JSONResponse(
             status_code=503,
-            content={"status": "error", "detail": f"Database connection failed: {exc}"},
+            content={
+                "status": "error",
+                "detail": f"Database connection failed ({_db_target_label()}): {exc}",
+            },
         )
 
 
 @app.get("/api/rooms")
-async def list_rooms_endpoint() -> dict[str, Any]:
+def list_rooms_endpoint() -> dict[str, Any]:
     """List all rooms stored in the database."""
-    ensure_db_initialized()
-    return {"rooms": database.list_rooms()}
+    try:
+        return {"rooms": _run_with_schema_retry(database.list_rooms)}
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Database connection failed ({_db_target_label()}): {exc}",
+        ) from exc
 
 
 def _require_owner(code: str, request: Request) -> None:
@@ -216,10 +259,49 @@ def _require_owner(code: str, request: Request) -> None:
         )
 
 
+def _check_room_access(
+    code: str, request: Request
+) -> tuple[dict[str, Any], bool, JSONResponse | None]:
+    """Verify owner or 1st-time-approved device access if the room requires approval."""
+    room, is_owner = database.get_room_with_owner_check(
+        code, request.headers.get("X-Owner-Token")
+    )
+    if not room:
+        raise LookupError(f"Room '{code}' not found.")
+    if is_owner or not room.get("require_approval"):
+        return room, is_owner, None
+    device_id = (request.headers.get("X-Device-Id") or "").strip()
+    status = database.get_device_access_status(code, device_id)
+    if status == "approved":
+        return room, False, None
+    return room, False, JSONResponse(
+        status_code=403,
+        content={
+            "detail": "Admin approval required to enter this flat.",
+            "access_status": status,
+            "room_code": room["code"],
+            "room_name": room["name"],
+        },
+    )
+
+
+def _broadcast_view_of_snapshot(snap: dict[str, Any]) -> dict[str, Any]:
+    """Derive a safe broadcast snapshot (hiding owner-only join requests when locked)."""
+    room = snap["room"]
+    if not room.get("has_owner_lock") or not room.get("is_owner"):
+        return snap
+    public_snap = dict(snap)
+    room_copy = dict(room)
+    room_copy["is_owner"] = False
+    public_snap["room"] = room_copy
+    public_snap["join_requests"] = []
+    return public_snap
+
+
 @app.post("/api/rooms", status_code=201)
-async def create_room_endpoint(req: CreateRoomRequest) -> dict[str, Any]:
+def create_room_endpoint(req: CreateRoomRequest) -> dict[str, Any]:
     """Create a new shared expense room with initial squad members."""
-    database.init_db()
+    ensure_db_initialized()
     try:
         room = database.create_room(
             name=req.name,
@@ -228,6 +310,7 @@ async def create_room_endpoint(req: CreateRoomRequest) -> dict[str, Any]:
             code=req.code,
             owner_name=req.owner_name,
             claim_owner=req.claim_owner,
+            require_approval=req.require_approval,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -237,6 +320,7 @@ async def create_room_endpoint(req: CreateRoomRequest) -> dict[str, Any]:
         room["code"],
         online_members=manager.online_players(room["code"]),
         is_owner=True,
+        room=room,
     )
     if owner_token:
         snap["owner_token"] = owner_token
@@ -244,7 +328,7 @@ async def create_room_endpoint(req: CreateRoomRequest) -> dict[str, Any]:
 
 
 @app.get("/api/rooms/{code}")
-async def get_room_endpoint(
+def get_room_endpoint(
     code: str,
     request: Request,
     date_from: str | None = Query(default=None),
@@ -252,10 +336,12 @@ async def get_room_endpoint(
     month: str | None = Query(default=None),
     member_id: int | None = Query(default=None),
     category: str | None = Query(default=None),
-) -> dict[str, Any]:
+) -> Any:
     """Return full room state, daily report, balances, and settlement suggestions."""
-    try:
-        is_owner = database.is_room_owner(code, request.headers.get("X-Owner-Token"))
+    def _load() -> Any:
+        room, is_owner, denied = _check_room_access(code, request)
+        if denied is not None:
+            return denied
         return settlement.build_room_snapshot(
             code,
             online_members=manager.online_players(code),
@@ -265,13 +351,97 @@ async def get_room_endpoint(
             member_id=member_id,
             category=category,
             is_owner=is_owner,
+            room=room,
         )
+
+    try:
+        return _run_with_schema_retry(_load)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
+@app.post("/api/rooms/{code}/join-requests", status_code=201)
+async def request_join_endpoint(code: str, req: JoinRequestBody) -> dict[str, Any]:
+    """Submit a 1st-time join approval request for admin review."""
+    try:
+        join_req = await asyncio.to_thread(
+            database.request_room_access, code, req.device_id, req.name
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if manager.has_connections(code):
+        ws_snap = await asyncio.to_thread(
+            settlement.build_room_snapshot,
+            code,
+            manager.online_players(code),
+        )
+        await manager.broadcast_room_update(
+            code, "join_request_updated", {"request": join_req}, snapshot=ws_snap
+        )
+    return {"request": join_req, "access_status": join_req["status"]}
+
+
+@app.post("/api/rooms/{code}/join-requests/{req_id}/approve")
+async def approve_join_endpoint(
+    code: str, req_id: int, request: Request
+) -> dict[str, Any]:
+    """Approve a roommate's 1st-time join request (admin only)."""
+    def _work() -> tuple[dict[str, Any], dict[str, Any]]:
+        _require_owner(code, request)
+        updated = database.decide_room_access(code, req_id, approve=True)
+        snap = settlement.build_room_snapshot(
+            code, online_members=manager.online_players(code), is_owner=True
+        )
+        return updated, snap
+
+    try:
+        updated, snap = await asyncio.to_thread(_work)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    if manager.has_connections(code):
+        await manager.broadcast_room_update(
+            code,
+            "join_request_approved",
+            {"request": updated},
+            snapshot=_broadcast_view_of_snapshot(snap),
+        )
+    return {"request": updated, "snapshot": snap}
+
+
+@app.post("/api/rooms/{code}/join-requests/{req_id}/reject")
+async def reject_join_endpoint(
+    code: str, req_id: int, request: Request
+) -> dict[str, Any]:
+    """Reject or revoke a roommate's join access (admin only)."""
+    def _work() -> tuple[dict[str, Any], dict[str, Any]]:
+        _require_owner(code, request)
+        updated = database.decide_room_access(code, req_id, approve=False)
+        snap = settlement.build_room_snapshot(
+            code, online_members=manager.online_players(code), is_owner=True
+        )
+        return updated, snap
+
+    try:
+        updated, snap = await asyncio.to_thread(_work)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    if manager.has_connections(code):
+        await manager.broadcast_room_update(
+            code,
+            "join_request_rejected",
+            {"request": updated},
+            snapshot=_broadcast_view_of_snapshot(snap),
+        )
+    return {"request": updated, "snapshot": snap}
+
+
 @app.post("/api/rooms/{code}/verify-owner")
-async def verify_owner_endpoint(code: str, request: Request) -> dict[str, Any]:
+def verify_owner_endpoint(code: str, request: Request) -> dict[str, Any]:
     """Verify whether the provided X-Owner-Token belongs to the room creator."""
     try:
         is_owner = database.is_room_owner(code, request.headers.get("X-Owner-Token"))
@@ -285,57 +455,69 @@ async def add_member_endpoint(
     code: str, req: AddMemberRequest, request: Request
 ) -> dict[str, Any]:
     """Add a new person to the room and notify all connected squad members."""
-    _require_owner(code, request)
-    try:
+    def _work() -> tuple[dict[str, Any], dict[str, Any]]:
+        _require_owner(code, request)
         member = database.add_member(code, req.name, req.color)
+        snap = settlement.build_room_snapshot(
+            code, online_members=manager.online_players(code), is_owner=True
+        )
+        return member, snap
+
+    try:
+        member, snap = await asyncio.to_thread(_work)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    await manager.broadcast_room_update(code, "member_added", {"member": member})
-    return {
-        "member": member,
-        "snapshot": settlement.build_room_snapshot(
+    if manager.has_connections(code):
+        await manager.broadcast_room_update(
             code,
-            online_members=manager.online_players(code),
-            is_owner=True,
-        ),
-    }
+            "member_added",
+            {"member": member},
+            snapshot=_broadcast_view_of_snapshot(snap),
+        )
+    return {"member": member, "snapshot": snap}
 
 
 @app.delete("/api/rooms/{code}/members/{member_id}")
 async def remove_member_endpoint(
-    code: str, member_id: int, request: Request
+    code: str,
+    member_id: int,
+    request: Request,
+    force: bool = Query(default=False),
 ) -> dict[str, Any]:
-    """Remove an unused member from the room."""
-    _require_owner(code, request)
+    """Remove a member from the room (admin only; force=True cascades entries)."""
+    def _work() -> tuple[dict[str, Any], dict[str, Any]]:
+        _require_owner(code, request)
+        removed = database.remove_member(code, member_id, force=force)
+        snap = settlement.build_room_snapshot(
+            code, online_members=manager.online_players(code), is_owner=True
+        )
+        return removed, snap
+
     try:
-        removed = database.remove_member(code, member_id)
+        removed, snap = await asyncio.to_thread(_work)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    await manager.broadcast_room_update(code, "member_removed", {"member": removed})
-    return {
-        "removed": removed,
-        "snapshot": settlement.build_room_snapshot(
+    if manager.has_connections(code):
+        await manager.broadcast_room_update(
             code,
-            online_members=manager.online_players(code),
-            is_owner=True,
-        ),
-    }
+            "member_removed",
+            {"member": removed},
+            snapshot=_broadcast_view_of_snapshot(snap),
+        )
+    return {"removed": removed, "snapshot": snap}
 
 
 @app.post("/api/rooms/{code}/transactions", status_code=201)
 async def add_transaction_endpoint(
     code: str, req: CreateTransactionRequest, request: Request
-) -> dict[str, Any]:
+) -> Any:
     """Add a daily expense or settlement and broadcast immediately to the room."""
-    if req.tx_type == "settlement":
-        _require_owner(code, request)
-    is_owner = database.is_room_owner(code, request.headers.get("X-Owner-Token"))
     tx_date = (req.tx_date or "").strip() or date.today().isoformat()
     try:
         amount_cents = to_cents(req.amount)
@@ -349,7 +531,18 @@ async def add_transaction_endpoint(
                 custom_cents[int(mid)] = int(
                     (dec * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
                 )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    def _work() -> tuple[dict[str, Any] | None, dict[str, Any] | None, JSONResponse | None]:
+        room, is_owner, denied = _check_room_access(code, request)
+        if denied is not None:
+            return None, None, denied
+        if req.tx_type == "settlement" and not is_owner:
+            raise HTTPException(
+                status_code=403,
+                detail="Only the flat owner who created this room can perform this action.",
+            )
         tx = database.create_transaction(
             room_code=code,
             paid_by_member_id=req.paid_by_member_id,
@@ -362,21 +555,35 @@ async def add_transaction_endpoint(
             created_by_name=req.created_by_name,
             split_member_ids=req.split_member_ids,
             custom_splits=custom_cents,
+            room_verified=True,
         )
+        snap = settlement.build_room_snapshot(
+            code,
+            online_members=manager.online_players(code),
+            is_owner=is_owner,
+            room=room,
+        )
+        return tx, snap, None
+
+    try:
+        tx, snap, denied = await asyncio.to_thread(_work)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    await manager.broadcast_room_update(code, "tx_added", {"transaction": tx})
-    return {
-        "transaction": tx,
-        "snapshot": settlement.build_room_snapshot(
+    if denied is not None:
+        return denied
+    assert tx is not None and snap is not None
+
+    if manager.has_connections(code):
+        await manager.broadcast_room_update(
             code,
-            online_members=manager.online_players(code),
-            is_owner=is_owner,
-        ),
-    }
+            "tx_added",
+            {"transaction": tx},
+            snapshot=_broadcast_view_of_snapshot(snap),
+        )
+    return {"transaction": tx, "snapshot": snap}
 
 
 @app.delete("/api/rooms/{code}/transactions/{tx_id}")
@@ -384,25 +591,31 @@ async def delete_transaction_endpoint(
     code: str, tx_id: int, request: Request
 ) -> dict[str, Any]:
     """Delete a transaction and broadcast the updated ledger to everyone in the room."""
-    _require_owner(code, request)
-    try:
+    def _work() -> tuple[dict[str, Any], dict[str, Any]]:
+        _require_owner(code, request)
         deleted = database.delete_transaction(code, tx_id)
+        snap = settlement.build_room_snapshot(
+            code, online_members=manager.online_players(code), is_owner=True
+        )
+        return deleted, snap
+
+    try:
+        deleted, snap = await asyncio.to_thread(_work)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    await manager.broadcast_room_update(code, "tx_deleted", {"transaction": deleted})
-    return {
-        "deleted": deleted,
-        "snapshot": settlement.build_room_snapshot(
+    if manager.has_connections(code):
+        await manager.broadcast_room_update(
             code,
-            online_members=manager.online_players(code),
-            is_owner=True,
-        ),
-    }
+            "tx_deleted",
+            {"transaction": deleted},
+            snapshot=_broadcast_view_of_snapshot(snap),
+        )
+    return {"deleted": deleted, "snapshot": snap}
 
 
 @app.get("/api/rooms/{code}/export.csv")
-async def export_csv_endpoint(
+def export_csv_endpoint(
     code: str,
     date_from: str | None = Query(default=None),
     date_to: str | None = Query(default=None),
@@ -474,20 +687,26 @@ async def export_csv_endpoint(
 async def room_websocket(websocket: WebSocket, code: str, player: str = "") -> None:
     """Real-time squad room socket: pushes live updates to every connected roommate."""
     room_code = code.strip().upper()
-    if not database.get_room_row(room_code):
-        await websocket.close(code=4004, reason="Room not found")
-        return
+    with database.request_connection_scope():
+        room = database.get_room_row(room_code)
+        if not room:
+            await websocket.close(code=4004, reason="Room not found")
+            return
 
-    await manager.connect(room_code, websocket, player)
-    try:
+        await manager.connect(room_code, websocket, player)
         snapshot = settlement.build_room_snapshot(
-            room_code, online_members=manager.online_players(room_code)
+            room_code, online_members=manager.online_players(room_code), room=room
         )
+
+    try:
         await websocket.send_json(
             {"event": "connected", "payload": {"player": player}, "snapshot": snapshot}
         )
         await manager.broadcast_room_update(
-            room_code, "presence_changed", {"player": player, "status": "joined"}
+            room_code,
+            "presence_changed",
+            {"player": player, "status": "joined"},
+            snapshot=snapshot,
         )
 
         while True:
@@ -496,16 +715,18 @@ async def room_websocket(websocket: WebSocket, code: str, player: str = "") -> N
             if msg_type == "set_player":
                 new_player = str(data.get("player", "")).strip()
                 manager.set_player(room_code, websocket, new_player)
-                await manager.broadcast_room_update(
-                    room_code, "presence_changed", {"player": new_player, "status": "switched"}
-                )
+                with database.request_connection_scope():
+                    await manager.broadcast_room_update(
+                        room_code, "presence_changed", {"player": new_player, "status": "switched"}
+                    )
             elif msg_type == "ping":
                 await websocket.send_json({"event": "pong"})
     except WebSocketDisconnect:
         left_player = manager.disconnect(room_code, websocket)
-        await manager.broadcast_room_update(
-            room_code, "presence_changed", {"player": left_player, "status": "left"}
-        )
+        with database.request_connection_scope():
+            await manager.broadcast_room_update(
+                room_code, "presence_changed", {"player": left_player, "status": "left"}
+            )
 
 
 if __name__ == "__main__":

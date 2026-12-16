@@ -22,7 +22,6 @@ Daily Tracker/
 │   └── test_app.py        # API, split math, DB, WebSocket, and serverless tests
 ├── .env.example           # Sample MySQL / environment configuration
 ├── .gitignore
-├── Procfile               # Railway / process runner command
 ├── README.md
 ├── requirements.txt
 └── vercel.json            # Vercel rewrites & function bundle config
@@ -32,7 +31,7 @@ Daily Tracker/
 
 - **Custom Room Lobby**: Create a shared expense room (`Room ID` like `BG7X4K`) or join any saved room (`?room=CODE`).
 - **Multi-Person Squad Roster**: Start with `Person A`, `Person B`, `Person C` or add roommates anytime, with live online presence indicators.
-- **Instant Live Room Sync**: Real-time WebSockets locally/on Railway (plus automatic 3-second polling fallback on serverless hosts).
+- **Instant Live Room Sync**: Automatic live polling on Vercel serverless (plus real-time WebSockets when running locally).
 - **Flexible Splitting**: Split equally across all or selected roommates (exact cent/paisa rounding), or enter custom exact amounts per person.
 - **Daily Transaction Report**: Day-by-day grouped ledger showing daily totals, per-person daily spend, filters by date/person/category, and one-click CSV export.
 - **Minimum-Transfer Settlement**: Automatically computes who owes whom and lets you record settlements with one click.
@@ -40,7 +39,7 @@ Daily Tracker/
 ## Database Setup (MySQL or SQLite)
 
 ### Option A: Connect to MySQL
-1. Ensure a MySQL server is running (local on port `3306` or remote/Railway).
+1. Ensure a MySQL/TiDB server is running (local on port `3306` or remote cloud DB).
 2. Copy `.env.example` to `.env` and set your credentials (`MYSQL_HOST` / `MYSQL_PORT` / `MYSQL_USER` / `MYSQL_PASSWORD` / `MYSQL_DATABASE`, or `DATABASE_URL` / `MYSQL_URL`).
 3. On startup, the app automatically creates the database (if missing) and all tables (`rooms`, `members`, `transactions`, `transaction_splits`).
 

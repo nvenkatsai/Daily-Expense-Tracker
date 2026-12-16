@@ -9,13 +9,15 @@ import secrets
 import sqlite3
 import ssl
 import string
+import threading
+import time
+from collections import deque
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 from urllib.parse import parse_qs, unquote, urlparse
-
-from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_DB_PATH = BASE_DIR / "data" / "squad_room.db"
@@ -32,11 +34,20 @@ PLAYER_COLORS = [
 ]
 
 
+_env_loaded = False
+
+
 def _load_env() -> None:
-    """Load environment variables from .env if present."""
+    """Load environment variables from .env once if present."""
+    global _env_loaded
+    if _env_loaded:
+        return
     env_file = BASE_DIR / ".env"
     if env_file.exists():
+        from dotenv import load_dotenv
+
         load_dotenv(env_file, override=False)
+    _env_loaded = True
 
 
 def get_db_path() -> Path:
@@ -156,8 +167,20 @@ class _DBSession:
     def __init__(self, conn: Any, engine: str) -> None:
         self.conn = conn
         self.engine = engine
+        self.has_writes = False
+
+    @staticmethod
+    def _is_write_sql(sql: str) -> bool:
+        head = sql.lstrip()[:7].upper()
+        return not (
+            head.startswith("SELECT")
+            or head.startswith("SHOW ")
+            or head.startswith("PRAGMA")
+        )
 
     def execute(self, sql: str, params: tuple[Any, ...] | list[Any] = ()) -> Any:
+        if self._is_write_sql(sql):
+            self.has_writes = True
         if self.engine == "mysql":
             cur = self.conn.cursor()
             cur.execute(_to_mysql_placeholders(sql), tuple(params))
@@ -165,6 +188,8 @@ class _DBSession:
         return self.conn.execute(sql, tuple(params))
 
     def executemany(self, sql: str, seq: list[tuple[Any, ...]]) -> Any:
+        if seq:
+            self.has_writes = True
         if self.engine == "mysql":
             cur = self.conn.cursor()
             cur.executemany(_to_mysql_placeholders(sql), seq)
@@ -231,28 +256,179 @@ def _mysql_connect_kwargs(mysql_cfg: dict[str, Any], include_db: bool = True) ->
     return kwargs
 
 
+_request_mysql_scope: ContextVar[dict[str, Any] | None] = ContextVar(
+    "_request_mysql_scope", default=None
+)
+_mysql_pool_lock = threading.Lock()
+_mysql_pool: dict[tuple[Any, ...], deque[tuple[Any, float]]] = {}
+_MYSQL_POOL_MAX_PER_KEY = 8
+_MYSQL_PING_IDLE_SECONDS = 45.0
+
+
+def is_missing_schema_error(exc: Exception) -> bool:
+    """Return True if an exception indicates missing database, table, or column."""
+    msg = str(exc).lower()
+    if "no such table" in msg or "no such column" in msg:
+        return True
+    args = getattr(exc, "args", ())
+    if args and isinstance(args[0], int) and args[0] in (1049, 1146, 1054):
+        return True
+    return False
+
+
+def _mysql_pool_key(mysql_cfg: dict[str, Any]) -> tuple[Any, ...]:
+    return (
+        mysql_cfg["host"],
+        int(mysql_cfg["port"]),
+        mysql_cfg["user"],
+        mysql_cfg["password"],
+        mysql_cfg["database"],
+        bool(mysql_cfg.get("ssl")),
+    )
+
+
+def _acquire_mysql_conn(mysql_cfg: dict[str, Any]) -> Any:
+    import pymysql
+    import pymysql.cursors
+
+    key = _mysql_pool_key(mysql_cfg)
+    now = time.monotonic()
+    while True:
+        pooled: tuple[Any, float] | None = None
+        with _mysql_pool_lock:
+            bucket = _mysql_pool.get(key)
+            if bucket:
+                pooled = bucket.pop()
+        if pooled is None:
+            break
+        conn, last_used = pooled
+        try:
+            if not getattr(conn, "open", False):
+                conn.close()
+                continue
+            if now - last_used > _MYSQL_PING_IDLE_SECONDS:
+                conn.ping(reconnect=True)
+            return conn
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    return pymysql.connect(
+        **_mysql_connect_kwargs(mysql_cfg, include_db=True),
+        cursorclass=pymysql.cursors.DictCursor,
+        autocommit=False,
+    )
+
+
+def _release_mysql_conn(mysql_cfg: dict[str, Any], conn: Any, dirty: bool = False) -> None:
+    if conn is None:
+        return
+    if not getattr(conn, "open", False):
+        try:
+            conn.close()
+        except Exception:
+            pass
+        return
+    if dirty:
+        try:
+            conn.rollback()
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return
+
+    key = _mysql_pool_key(mysql_cfg)
+    now = time.monotonic()
+    with _mysql_pool_lock:
+        bucket = _mysql_pool.setdefault(key, deque())
+        if len(bucket) < _MYSQL_POOL_MAX_PER_KEY:
+            bucket.append((conn, now))
+            return
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+@contextmanager
+def request_connection_scope() -> Iterator[None]:
+    """Reuse a single MySQL connection across sequential queries in one HTTP/WS scope."""
+    if _request_mysql_scope.get() is not None:
+        yield
+        return
+    scope: dict[str, Any] = {"conn": None, "cfg": None}
+    token = _request_mysql_scope.set(scope)
+    try:
+        yield
+    finally:
+        _request_mysql_scope.reset(token)
+        conn = scope.get("conn")
+        cfg = scope.get("cfg")
+        if conn is not None:
+            if cfg is not None:
+                _release_mysql_conn(cfg, conn)
+            else:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+
 @contextmanager
 def get_conn() -> Iterator[_DBSession]:
     """Yield a configured database session (MySQL if configured, else SQLite)."""
     mysql_cfg = get_mysql_config()
     if mysql_cfg is not None:
-        import pymysql
-        import pymysql.cursors
+        scope = _request_mysql_scope.get()
+        if scope is not None:
+            conn = scope.get("conn")
+            if conn is None or not getattr(conn, "open", False):
+                conn = _acquire_mysql_conn(mysql_cfg)
+                scope["conn"] = conn
+                scope["cfg"] = mysql_cfg
+            session = _DBSession(conn, "mysql")
+            try:
+                yield session
+                if session.has_writes:
+                    conn.commit()
+            except Exception:
+                try:
+                    if session.has_writes:
+                        conn.rollback()
+                except Exception:
+                    scope["conn"] = None
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                raise
+            return
 
-        conn = pymysql.connect(
-            **_mysql_connect_kwargs(mysql_cfg, include_db=True),
-            cursorclass=pymysql.cursors.DictCursor,
-            autocommit=False,
-        )
+        conn = _acquire_mysql_conn(mysql_cfg)
         session = _DBSession(conn, "mysql")
         try:
             yield session
-            conn.commit()
+            if session.has_writes:
+                conn.commit()
         except Exception:
-            conn.rollback()
+            if session.has_writes:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+            conn = None
             raise
         finally:
-            conn.close()
+            if conn is not None:
+                _release_mysql_conn(mysql_cfg, conn, dirty=False)
         return
 
     db_path = get_db_path()
@@ -264,9 +440,11 @@ def get_conn() -> Iterator[_DBSession]:
     session = _DBSession(conn, "sqlite")
     try:
         yield session
-        conn.commit()
+        if session.has_writes:
+            conn.commit()
     except Exception:
-        conn.rollback()
+        if session.has_writes:
+            conn.rollback()
         raise
     finally:
         conn.close()
@@ -287,7 +465,23 @@ def init_db() -> None:
                 currency VARCHAR(8) NOT NULL DEFAULT '₹',
                 owner_name VARCHAR(40) NOT NULL DEFAULT '',
                 owner_token VARCHAR(64) NOT NULL DEFAULT '',
+                require_approval TINYINT(1) NOT NULL DEFAULT 0,
                 created_at VARCHAR(40) NOT NULL
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS room_access (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                room_code VARCHAR(16) NOT NULL,
+                device_id VARCHAR(64) NOT NULL,
+                requester_name VARCHAR(40) NOT NULL,
+                status VARCHAR(16) NOT NULL DEFAULT 'pending',
+                created_at VARCHAR(40) NOT NULL,
+                updated_at VARCHAR(40) NOT NULL,
+                UNIQUE KEY uq_room_device (room_code, device_id),
+                INDEX idx_access_room (room_code, status),
+                CONSTRAINT fk_access_room FOREIGN KEY (room_code)
+                    REFERENCES rooms(code) ON DELETE CASCADE
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
             """,
             """
@@ -339,10 +533,17 @@ def init_db() -> None:
             """,
         ]
 
+        expected_tables = ("rooms", "room_access", "members", "transactions", "transaction_splits")
+
         def _apply_mysql_schema() -> None:
             with get_conn() as session:
-                for stmt in ddl_statements:
-                    session.execute(stmt)
+                existing_tables = {
+                    str(next(iter(r.values()))).lower()
+                    for r in session.execute("SHOW TABLES").fetchall()
+                }
+                for table_name, stmt in zip(expected_tables, ddl_statements):
+                    if table_name not in existing_tables:
+                        session.execute(stmt)
                 cols = {
                     str(r["Field"]).lower()
                     for r in session.execute("SHOW COLUMNS FROM rooms").fetchall()
@@ -354,6 +555,10 @@ def init_db() -> None:
                 if "owner_token" not in cols:
                     session.execute(
                         "ALTER TABLE rooms ADD COLUMN owner_token VARCHAR(64) NOT NULL DEFAULT ''"
+                    )
+                if "require_approval" not in cols:
+                    session.execute(
+                        "ALTER TABLE rooms ADD COLUMN require_approval TINYINT(1) NOT NULL DEFAULT 0"
                     )
 
         try:
@@ -391,7 +596,19 @@ def init_db() -> None:
                 currency TEXT NOT NULL DEFAULT '₹',
                 owner_name TEXT NOT NULL DEFAULT '',
                 owner_token TEXT NOT NULL DEFAULT '',
+                require_approval INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS room_access (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                room_code TEXT NOT NULL REFERENCES rooms(code) ON DELETE CASCADE,
+                device_id TEXT NOT NULL,
+                requester_name TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(room_code, device_id)
             );
 
             CREATE TABLE IF NOT EXISTS members (
@@ -428,6 +645,7 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_members_room ON members(room_code);
             CREATE INDEX IF NOT EXISTS idx_tx_room_date ON transactions(room_code, tx_date DESC, id DESC);
             CREATE INDEX IF NOT EXISTS idx_splits_tx ON transaction_splits(transaction_id);
+            CREATE INDEX IF NOT EXISTS idx_access_room ON room_access(room_code, status);
             """
         )
         sqlite_cols = {
@@ -441,6 +659,10 @@ def init_db() -> None:
         if "owner_token" not in sqlite_cols:
             session.conn.execute(
                 "ALTER TABLE rooms ADD COLUMN owner_token TEXT NOT NULL DEFAULT ''"
+            )
+        if "require_approval" not in sqlite_cols:
+            session.conn.execute(
+                "ALTER TABLE rooms ADD COLUMN require_approval INTEGER NOT NULL DEFAULT 0"
             )
 
 
@@ -463,6 +685,7 @@ def create_room(
     code: str | None = None,
     owner_name: str = "",
     claim_owner: bool = False,
+    require_approval: bool = False,
 ) -> dict[str, Any]:
     """Create a room and optionally seed initial squad members."""
     clean_name = name.strip()
@@ -471,6 +694,7 @@ def create_room(
     clean_currency = (currency or "₹").strip()[:4] or "₹"
     clean_owner_name = owner_name.strip()[:40]
     owner_token = secrets.token_urlsafe(24) if claim_owner else ""
+    approval_flag = 1 if require_approval else 0
     now = utc_now_iso()
 
     with get_conn() as conn:
@@ -505,8 +729,8 @@ def create_room(
             clean_owner_name = clean_members[0][:40]
 
         conn.execute(
-            "INSERT INTO rooms (code, name, currency, owner_name, owner_token, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (room_code, clean_name, clean_currency, clean_owner_name, owner_token, now),
+            "INSERT INTO rooms (code, name, currency, owner_name, owner_token, require_approval, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (room_code, clean_name, clean_currency, clean_owner_name, owner_token, approval_flag, now),
         )
 
         for idx, m_name in enumerate(clean_members):
@@ -523,19 +747,33 @@ def create_room(
     return room_row
 
 
-def get_room_row(room_code: str) -> dict[str, Any] | None:
-    """Fetch basic room metadata (excluding secret owner token)."""
+def get_room_with_owner_check(
+    room_code: str, provided_token: str | None
+) -> tuple[dict[str, Any] | None, bool]:
+    """Fetch room metadata and verify owner token in a single query."""
     with get_conn() as conn:
         row = conn.execute(
-            "SELECT code, name, currency, owner_name, owner_token, created_at FROM rooms WHERE code = ?",
+            "SELECT code, name, currency, owner_name, owner_token, require_approval, created_at FROM rooms WHERE code = ?",
             (room_code.strip().upper(),),
         ).fetchone()
         if not row:
-            return None
+            return None, False
         data = dict(row)
-        has_lock = bool(data.pop("owner_token", ""))
-        data["has_owner_lock"] = has_lock
-        return data
+        stored = str(data.pop("owner_token", "") or "")
+        data["has_owner_lock"] = bool(stored)
+        data["require_approval"] = bool(data.get("require_approval"))
+        if not stored:
+            is_owner = True
+        else:
+            candidate = (provided_token or "").strip()
+            is_owner = bool(candidate) and secrets.compare_digest(stored, candidate)
+        return data, is_owner
+
+
+def get_room_row(room_code: str) -> dict[str, Any] | None:
+    """Fetch basic room metadata (excluding secret owner token)."""
+    data, _ = get_room_with_owner_check(room_code, None)
+    return data
 
 
 def is_room_owner(room_code: str, provided_token: str | None) -> bool:
@@ -566,13 +804,23 @@ def list_rooms() -> list[dict[str, Any]]:
                 r.name,
                 r.currency,
                 r.created_at,
-                (SELECT COUNT(*) FROM members m WHERE m.room_code = r.code) AS member_count,
-                (SELECT COUNT(*) FROM transactions t WHERE t.room_code = r.code) AS transaction_count,
-                COALESCE(
-                    (SELECT SUM(t.amount_cents) FROM transactions t WHERE t.room_code = r.code AND t.tx_type = 'expense'),
-                    0
-                ) AS total_expense_cents
+                COALESCE(mc.cnt, 0) AS member_count,
+                COALESCE(tc.tx_cnt, 0) AS transaction_count,
+                COALESCE(tc.exp_cents, 0) AS total_expense_cents
             FROM rooms r
+            LEFT JOIN (
+                SELECT room_code, COUNT(*) AS cnt
+                FROM members
+                GROUP BY room_code
+            ) mc ON mc.room_code = r.code
+            LEFT JOIN (
+                SELECT
+                    room_code,
+                    COUNT(*) AS tx_cnt,
+                    SUM(CASE WHEN tx_type = 'expense' THEN amount_cents ELSE 0 END) AS exp_cents
+                FROM transactions
+                GROUP BY room_code
+            ) tc ON tc.room_code = r.code
             ORDER BY r.created_at DESC
             """
         ).fetchall()
@@ -666,8 +914,126 @@ def add_member(room_code: str, name: str, color: str | None = None) -> dict[str,
         return dict(row)
 
 
-def remove_member(room_code: str, member_id: int) -> dict[str, Any]:
-    """Remove a member if they have no transactions or splits."""
+def get_device_access_status(room_code: str, device_id: str | None) -> str:
+    """Return 'approved', 'pending', 'rejected', or 'not_requested' for a device."""
+    clean_dev = (device_id or "").strip()[:64]
+    if not clean_dev:
+        return "not_requested"
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT status FROM room_access WHERE room_code = ? AND device_id = ?",
+            (room_code.strip().upper(), clean_dev),
+        ).fetchone()
+        return str(row["status"]) if row else "not_requested"
+
+
+def request_room_access(room_code: str, device_id: str, requester_name: str) -> dict[str, Any]:
+    """Create or refresh a 1st-time join approval request for a device."""
+    code = room_code.strip().upper()
+    clean_dev = device_id.strip()[:64]
+    clean_name = requester_name.strip()[:40]
+    if not clean_dev:
+        raise ValueError("Device ID is required.")
+    if not clean_name:
+        raise ValueError("Your name is required to request flat access.")
+
+    now = utc_now_iso()
+    with get_conn() as conn:
+        room = conn.execute("SELECT 1 FROM rooms WHERE code = ?", (code,)).fetchone()
+        if not room:
+            raise LookupError(f"Room '{code}' not found.")
+
+        existing = conn.execute(
+            "SELECT id, status FROM room_access WHERE room_code = ? AND device_id = ?",
+            (code, clean_dev),
+        ).fetchone()
+        if existing:
+            if existing["status"] == "approved":
+                row = conn.execute(
+                    "SELECT id, room_code, device_id, requester_name, status, created_at, updated_at FROM room_access WHERE id = ?",
+                    (existing["id"],),
+                ).fetchone()
+                return dict(row)
+            conn.execute(
+                "UPDATE room_access SET requester_name = ?, status = 'pending', updated_at = ? WHERE id = ?",
+                (clean_name, now, existing["id"]),
+            )
+            req_id = int(existing["id"])
+        else:
+            cur = conn.execute(
+                "INSERT INTO room_access (room_code, device_id, requester_name, status, created_at, updated_at) VALUES (?, ?, ?, 'pending', ?, ?)",
+                (code, clean_dev, clean_name, now, now),
+            )
+            req_id = int(cur.lastrowid)
+
+        row = conn.execute(
+            "SELECT id, room_code, device_id, requester_name, status, created_at, updated_at FROM room_access WHERE id = ?",
+            (req_id,),
+        ).fetchone()
+        return dict(row)
+
+
+def list_room_access_requests(room_code: str) -> list[dict[str, Any]]:
+    """Return pending and approved device access entries for admin management."""
+    code = room_code.strip().upper()
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, room_code, device_id, requester_name, status, created_at, updated_at
+            FROM room_access
+            WHERE room_code = ? AND status IN ('pending', 'approved')
+            ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, id DESC
+            """,
+            (code,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def decide_room_access(room_code: str, request_id: int, approve: bool) -> dict[str, Any]:
+    """Approve or reject/revoke a roommate join request (auto-adds new member on approve)."""
+    code = room_code.strip().upper()
+    new_status = "approved" if approve else "rejected"
+    now = utc_now_iso()
+
+    with get_conn() as conn:
+        req = conn.execute(
+            "SELECT id, room_code, device_id, requester_name, status FROM room_access WHERE id = ? AND room_code = ?",
+            (request_id, code),
+        ).fetchone()
+        if not req:
+            raise LookupError("Join request not found.")
+
+        conn.execute(
+            "UPDATE room_access SET status = ?, updated_at = ? WHERE id = ?",
+            (new_status, now, request_id),
+        )
+
+        if approve:
+            r_name = str(req["requester_name"]).strip()
+            existing_member = conn.execute(
+                "SELECT 1 FROM members WHERE room_code = ? AND LOWER(name) = LOWER(?)",
+                (code, r_name),
+            ).fetchone()
+            if not existing_member and r_name:
+                count_row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM members WHERE room_code = ?", (code,)
+                ).fetchone()
+                idx = int(count_row["cnt"]) if count_row else 0
+                color = PLAYER_COLORS[idx % len(PLAYER_COLORS)]
+                conn.execute(
+                    "INSERT INTO members (room_code, name, color, created_at) VALUES (?, ?, ?, ?)",
+                    (code, r_name, color, now),
+                )
+
+        updated = conn.execute(
+            "SELECT id, room_code, device_id, requester_name, status, created_at, updated_at FROM room_access WHERE id = ?",
+            (request_id,),
+        ).fetchone()
+        return dict(updated)
+
+
+def remove_member(room_code: str, member_id: int, force: bool = False) -> dict[str, Any]:
+    """Remove a member (protected if they have transactions unless force=True)."""
     code = room_code.strip().upper()
     with get_conn() as conn:
         member = conn.execute(
@@ -677,17 +1043,22 @@ def remove_member(room_code: str, member_id: int) -> dict[str, Any]:
         if not member:
             raise LookupError("Member not found in this room.")
 
-        used_paid = conn.execute(
-            "SELECT 1 FROM transactions WHERE paid_by_member_id = ? LIMIT 1", (member_id,)
-        ).fetchone()
-        used_split = conn.execute(
-            "SELECT 1 FROM transaction_splits WHERE member_id = ? LIMIT 1", (member_id,)
-        ).fetchone()
-        if used_paid or used_split:
-            raise ValueError(
-                f"Cannot remove '{member['name']}' because they are part of existing transactions."
-            )
+        if not force:
+            used_paid = conn.execute(
+                "SELECT 1 FROM transactions WHERE paid_by_member_id = ? LIMIT 1", (member_id,)
+            ).fetchone()
+            used_split = conn.execute(
+                "SELECT 1 FROM transaction_splits WHERE member_id = ? LIMIT 1", (member_id,)
+            ).fetchone()
+            if used_paid or used_split:
+                raise ValueError(
+                    f"Cannot remove '{member['name']}' because they are part of existing transactions."
+                )
 
+        conn.execute(
+            "DELETE FROM room_access WHERE room_code = ? AND LOWER(requester_name) = LOWER(?)",
+            (code, str(member["name"])),
+        )
         conn.execute("DELETE FROM members WHERE id = ?", (member_id,))
         return dict(member)
 
@@ -704,6 +1075,7 @@ def create_transaction(
     created_by_name: str = "",
     split_member_ids: list[int] | None = None,
     custom_splits: dict[int, int] | None = None,
+    room_verified: bool = False,
 ) -> dict[str, Any]:
     """Record a daily expense or settlement payment with validated splits."""
     code = room_code.strip().upper()
@@ -715,10 +1087,16 @@ def create_transaction(
     if tx_type not in ("expense", "settlement"):
         raise ValueError("Invalid transaction type.")
 
+    clean_category = (category or "General").strip() or "General"
+    clean_date = tx_date.strip()
+    clean_notes = notes.strip()
+    clean_creator = created_by_name.strip()
+
     with get_conn() as conn:
-        room = conn.execute("SELECT 1 FROM rooms WHERE code = ?", (code,)).fetchone()
-        if not room:
-            raise LookupError(f"Room '{code}' not found.")
+        if not room_verified:
+            room = conn.execute("SELECT 1 FROM rooms WHERE code = ?", (code,)).fetchone()
+            if not room:
+                raise LookupError(f"Room '{code}' not found.")
 
         members_rows = conn.execute(
             "SELECT id, name, color FROM members WHERE room_code = ? ORDER BY id ASC",
@@ -761,12 +1139,12 @@ def create_transaction(
                 code,
                 paid_by_member_id,
                 clean_title,
-                (category or "General").strip() or "General",
+                clean_category,
                 amount_cents,
-                tx_date.strip(),
+                clean_date,
                 tx_type,
-                notes.strip(),
-                created_by_name.strip(),
+                clean_notes,
+                clean_creator,
                 now,
             ),
         )
@@ -776,7 +1154,33 @@ def create_transaction(
             [(tx_id, mid, share) for mid, share in validated_splits],
         )
 
-    return get_transaction(code, tx_id)  # type: ignore[return-value]
+    payer = member_map[paid_by_member_id]
+    return {
+        "id": tx_id,
+        "room_code": code,
+        "paid_by_member_id": paid_by_member_id,
+        "paid_by_name": payer["name"],
+        "paid_by_color": payer["color"],
+        "title": clean_title,
+        "category": clean_category,
+        "amount_cents": amount_cents,
+        "amount": round(amount_cents / 100, 2),
+        "tx_date": clean_date,
+        "tx_type": tx_type,
+        "notes": clean_notes,
+        "created_by_name": clean_creator,
+        "created_at": now,
+        "splits": [
+            {
+                "member_id": mid,
+                "member_name": member_map[mid]["name"],
+                "member_color": member_map[mid]["color"],
+                "share_cents": share,
+                "share_amount": round(share / 100, 2),
+            }
+            for mid, share in validated_splits
+        ],
+    }
 
 
 def get_transaction(room_code: str, tx_id: int) -> dict[str, Any] | None:

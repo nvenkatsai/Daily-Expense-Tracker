@@ -91,6 +91,10 @@ html, body {
   display: none !important;
 }
 
+.boot-to-room #lobbyView {
+  display: none !important;
+}
+
 /* Ambient Backdrop & Architectural Grid */
 .bg-grid {
   position: fixed;
@@ -288,6 +292,12 @@ html, body {
 
 .btn:active {
   transform: translateY(0) scale(0.99);
+}
+
+.btn:disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+  transform: none;
 }
 
 .btn:focus-visible {
@@ -1628,6 +1638,117 @@ input:focus, select:focus {
   font-family: var(--font-mono);
   color: var(--text-primary);
   font-variant-numeric: tabular-nums;
+}
+
+/* Approval Gate & Admin Requests */
+.approval-shell {
+  position: relative;
+  z-index: 1;
+  max-width: 520px;
+  margin: 70px auto;
+  padding: 0 20px;
+  animation: fadeSlideUp 0.35s var(--ease-out);
+}
+
+.approval-card {
+  padding: 28px;
+}
+
+.gate-copy {
+  color: var(--text-secondary);
+  font-size: 0.9rem;
+  line-height: 1.55;
+  margin: 0 0 18px;
+}
+
+.gate-status-box {
+  margin-top: 16px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--amber-soft);
+  border: 1px solid rgba(245, 166, 35, 0.35);
+  color: var(--amber-bright);
+  font-size: 0.85rem;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.gate-status-box .pulse-dot {
+  background: var(--amber-bright);
+}
+
+.gate-status-box.is-rejected {
+  background: var(--crimson-soft);
+  border-color: rgba(244, 63, 94, 0.35);
+  color: #fda4af;
+}
+
+.gate-status-box.is-rejected .pulse-dot {
+  background: var(--crimson);
+  animation: none;
+}
+
+.gate-footer-actions {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.requests-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.request-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: rgba(9, 13, 22, 0.62);
+  border: 1px solid var(--border-subtle);
+}
+
+.request-info {
+  min-width: 0;
+}
+
+.request-name {
+  font-weight: 700;
+  font-size: 0.9rem;
+  color: var(--text-primary);
+}
+
+.request-sub {
+  font-size: 0.74rem;
+  color: var(--text-muted);
+}
+
+.request-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.btn-danger-ghost {
+  background: transparent;
+  color: #fda4af;
+  border-color: rgba(244, 63, 94, 0.35);
+}
+
+.btn-danger-ghost:hover {
+  background: var(--crimson-soft);
+  color: #fff;
 }
 
 /* Toasts */

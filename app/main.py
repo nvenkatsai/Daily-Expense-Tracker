@@ -83,6 +83,21 @@ class UpdateNotepadRequest(BaseModel):
     updated_by: str = Field(default="", max_length=40)
 
 
+class CreateRecurringBillRequest(BaseModel):
+    paid_by_member_id: int
+    title: str = Field(..., min_length=1, max_length=120)
+    amount: float = Field(..., gt=0)
+    category: str = Field(default="Utilities", max_length=40)
+    split_member_ids: list[int] | None = None
+    created_by_name: str = Field(default="", max_length=40)
+
+
+class PostRecurringBillsRequest(BaseModel):
+    bill_ids: list[int] | None = None
+    tx_date: str | None = None
+    posted_by: str = Field(default="", max_length=40)
+
+
 class RoomConnectionManager:
     """Tracks live WebSocket connections per room, player presence, and auth metadata."""
 
@@ -823,6 +838,148 @@ async def delete_transaction_endpoint(
     if snap is None:
         return {"deleted": deleted}
     return {"deleted": deleted, "snapshot": snap}
+
+
+@app.post("/api/rooms/{code}/recurring-bills", status_code=201)
+async def create_recurring_bill_endpoint(
+    code: str, req: CreateRecurringBillRequest, request: Request
+) -> Any:
+    """Save a recurring monthly flat bill template."""
+    try:
+        amount_cents = to_cents(req.amount)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    lite = request.headers.get("X-Lite-Response") == "1" and not manager.has_connections(code)
+
+    def _work() -> tuple[dict[str, Any] | None, dict[str, Any] | None, JSONResponse | None]:
+        room, is_owner, denied = _check_room_access(code, request)
+        if denied is not None:
+            return None, None, denied
+        bill = database.create_recurring_bill(
+            room_code=code,
+            paid_by_member_id=req.paid_by_member_id,
+            title=req.title,
+            amount_cents=amount_cents,
+            category=req.category,
+            split_member_ids=req.split_member_ids,
+            created_by_name=req.created_by_name,
+        )
+        snap = (
+            None
+            if lite
+            else settlement.build_room_snapshot(
+                code,
+                online_members=manager.online_players(code),
+                is_owner=is_owner,
+                room=room,
+            )
+        )
+        return bill, snap, None
+
+    try:
+        bill, snap, denied = await asyncio.to_thread(_run_with_schema_retry, _work)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if denied is not None:
+        return denied
+    assert bill is not None
+
+    if snap is not None and manager.has_connections(code):
+        await manager.broadcast_room_update(
+            code,
+            "recurring_updated",
+            {"bill": bill},
+            snapshot=_broadcast_view_of_snapshot(snap),
+        )
+    if snap is None:
+        return {"bill": bill}
+    return {"bill": bill, "snapshot": snap}
+
+
+@app.delete("/api/rooms/{code}/recurring-bills/{bill_id}")
+async def delete_recurring_bill_endpoint(
+    code: str, bill_id: int, request: Request
+) -> dict[str, Any]:
+    """Delete a saved recurring flat bill template (admin only)."""
+    lite = request.headers.get("X-Lite-Response") == "1" and not manager.has_connections(code)
+
+    def _work() -> tuple[dict[str, Any], dict[str, Any] | None]:
+        _require_owner(code, request)
+        deleted = database.delete_recurring_bill(code, bill_id)
+        snap = (
+            None
+            if lite
+            else settlement.build_room_snapshot(
+                code, online_members=manager.online_players(code), is_owner=True
+            )
+        )
+        return deleted, snap
+
+    try:
+        deleted, snap = await asyncio.to_thread(_run_with_schema_retry, _work)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    if snap is not None and manager.has_connections(code):
+        await manager.broadcast_room_update(
+            code,
+            "recurring_updated",
+            {"deleted": deleted},
+            snapshot=_broadcast_view_of_snapshot(snap),
+        )
+    if snap is None:
+        return {"deleted": deleted}
+    return {"deleted": deleted, "snapshot": snap}
+
+
+@app.post("/api/rooms/{code}/recurring-bills/post", status_code=201)
+async def post_recurring_bills_endpoint(
+    code: str, req: PostRecurringBillsRequest, request: Request
+) -> Any:
+    """Post one or all saved recurring flat bills as expenses in one click."""
+    tx_date = (req.tx_date or "").strip() or date.today().isoformat()
+
+    def _work() -> tuple[list[dict[str, Any]] | None, dict[str, Any] | None, JSONResponse | None]:
+        room, is_owner, denied = _check_room_access(code, request)
+        if denied is not None:
+            return None, None, denied
+        posted = database.post_recurring_bills(
+            room_code=code,
+            tx_date=tx_date,
+            bill_ids=req.bill_ids,
+            posted_by=req.posted_by,
+        )
+        snap = settlement.build_room_snapshot(
+            code,
+            online_members=manager.online_players(code),
+            is_owner=is_owner,
+            room=room,
+        )
+        return posted, snap, None
+
+    try:
+        posted, snap, denied = await asyncio.to_thread(_run_with_schema_retry, _work)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if denied is not None:
+        return denied
+    assert posted is not None and snap is not None
+
+    if manager.has_connections(code):
+        await manager.broadcast_room_update(
+            code,
+            "recurring_bills_posted",
+            {"count": len(posted), "posted_by": req.posted_by},
+            snapshot=_broadcast_view_of_snapshot(snap),
+        )
+    return {"transactions": posted, "snapshot": snap}
 
 
 @app.get("/api/rooms/{code}/export.csv")

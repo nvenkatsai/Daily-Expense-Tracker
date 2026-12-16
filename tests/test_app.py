@@ -836,6 +836,113 @@ class SquadRoomAppTest(unittest.TestCase):
         )
         self.assertEqual(readd.status_code, 201)
 
+    def test_recurring_flat_bills_and_ui_split_controls(self) -> None:
+        # Verify split selector & recurring bills UI markup are served
+        home = self.client.get("/")
+        self.assertEqual(home.status_code, 200)
+        self.assertIn("splitOptionsBox", home.text)
+        self.assertIn("splitModeCustomBtn", home.text)
+        self.assertIn("recurringBillForm", home.text)
+        self.assertIn("postAllRecurringBtn", home.text)
+
+        create_res = self.client.post(
+            "/api/rooms",
+            json={
+                "name": "Flat 606",
+                "members": ["Alice", "Bob", "Carol"],
+                "code": "REC606",
+                "require_approval": True,
+            },
+        )
+        self.assertEqual(create_res.status_code, 201)
+        owner_token = create_res.json()["owner_token"]
+        members = {m["name"]: m["id"] for m in create_res.json()["members"]}
+
+        # Unapproved caller cannot create or post recurring bills
+        unauth_create = self.client.post(
+            "/api/rooms/REC606/recurring-bills",
+            headers={"X-Device-Id": "dev-stranger"},
+            json={
+                "paid_by_member_id": members["Alice"],
+                "title": "Monthly Rent",
+                "amount": 15000.0,
+                "category": "Rent",
+            },
+        )
+        self.assertEqual(unauth_create.status_code, 403)
+
+        # Owner saves two recurring bills: Rent (all 3) and Wi-Fi (Alice + Bob only)
+        b1 = self.client.post(
+            "/api/rooms/REC606/recurring-bills",
+            headers={"X-Owner-Token": owner_token},
+            json={
+                "paid_by_member_id": members["Alice"],
+                "title": "Monthly Rent",
+                "amount": 15000.0,
+                "category": "Rent",
+                "created_by_name": "Alice",
+            },
+        )
+        self.assertEqual(b1.status_code, 201)
+        b1_id = b1.json()["bill"]["id"]
+
+        b2 = self.client.post(
+            "/api/rooms/REC606/recurring-bills",
+            headers={"X-Owner-Token": owner_token},
+            json={
+                "paid_by_member_id": members["Bob"],
+                "title": "Wi-Fi",
+                "amount": 1000.0,
+                "category": "Utilities",
+                "split_member_ids": [members["Alice"], members["Bob"]],
+                "created_by_name": "Bob",
+            },
+        )
+        self.assertEqual(b2.status_code, 201)
+        b2_id = b2.json()["bill"]["id"]
+
+        # Post all recurring bills in one click and verify WebSocket broadcast + balances
+        with self.client.websocket_connect(
+            f"/ws/rooms/REC606?player=Alice&owner_token={owner_token}"
+        ) as ws:
+            ws.receive_json()  # connected
+            ws.receive_json()  # presence_changed
+
+            post_res = self.client.post(
+                "/api/rooms/REC606/recurring-bills/post",
+                headers={"X-Owner-Token": owner_token},
+                json={"tx_date": "2026-12-01", "posted_by": "Alice"},
+            )
+            self.assertEqual(post_res.status_code, 201)
+            self.assertEqual(len(post_res.json()["transactions"]), 2)
+            snap = post_res.json()["snapshot"]
+            self.assertEqual(snap["summary"]["total_expense"], 16000.0)
+            self.assertTrue(all(b["last_posted_at"] for b in snap["recurring_bills"]))
+
+            bal = {b["name"]: b["net_cents"] for b in snap["balances"]}
+            # Alice paid 15000, share 5000 + 500 = 5500 -> +9500
+            self.assertEqual(bal["Alice"], 950000)
+            # Bob paid 1000, share 5000 + 500 = 5500 -> -4500
+            self.assertEqual(bal["Bob"], -450000)
+            # Carol paid 0, share 5000 -> -5000
+            self.assertEqual(bal["Carol"], -500000)
+
+            ws_msg = ws.receive_json()
+            self.assertEqual(ws_msg["event"], "recurring_bills_posted")
+            self.assertEqual(ws_msg["payload"]["count"], 2)
+
+        # Non-owner cannot delete a recurring bill; owner can
+        self.assertEqual(
+            self.client.delete(f"/api/rooms/REC606/recurring-bills/{b1_id}").status_code,
+            403,
+        )
+        del_res = self.client.delete(
+            f"/api/rooms/REC606/recurring-bills/{b2_id}",
+            headers={"X-Owner-Token": owner_token},
+        )
+        self.assertEqual(del_res.status_code, 200)
+        self.assertEqual(len(del_res.json()["snapshot"]["recurring_bills"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

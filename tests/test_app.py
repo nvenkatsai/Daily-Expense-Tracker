@@ -228,7 +228,15 @@ class SquadRoomAppTest(unittest.TestCase):
 
         # Simulate a fresh server instance reading from the same SQLite database
         with TestClient(app) as fresh_client:
-            rooms_res = fresh_client.get("/api/rooms")
+            # Strangers who never joined the room do not see it in saved flats
+            anon_rooms = fresh_client.get("/api/rooms")
+            self.assertEqual(anon_rooms.status_code, 200)
+            self.assertEqual(anon_rooms.json()["rooms"], [])
+
+            # People who previously joined with the room code/link see the persisted data
+            rooms_res = fresh_client.get(
+                "/api/rooms", headers={"X-Joined-Rooms": '["DB206"]'}
+            )
             self.assertEqual(rooms_res.status_code, 200)
             rooms = rooms_res.json()["rooms"]
             self.assertTrue(any(r["code"] == "DB206" and r["total_expense"] == 500.0 for r in rooms))
@@ -314,7 +322,7 @@ class SquadRoomAppTest(unittest.TestCase):
         with TestClient(vercel_app) as vc:
             home = vc.get("/")
             self.assertEqual(home.status_code, 200)
-            self.assertIn("SQUAD", home.text)
+            self.assertIn("Daily Expense Tracker (DET)", home.text)
             idx_alias = vc.get("/api/index")
             self.assertEqual(idx_alias.status_code, 200)
             css = vc.get("/static/styles.css")
@@ -566,6 +574,267 @@ class SquadRoomAppTest(unittest.TestCase):
             "/api/rooms/APP101", headers={"X-Device-Id": "dev-rahul"}
         )
         self.assertEqual(after_remove.status_code, 403)
+
+    def test_unauthenticated_access_protection(self) -> None:
+        # require_approval=True must always generate an owner_token even if claim_owner=False
+        create_res = self.client.post(
+            "/api/rooms",
+            json={
+                "name": "Private Vault",
+                "members": ["Admin"],
+                "code": "SEC901",
+                "require_approval": True,
+                "claim_owner": False,
+            },
+        )
+        self.assertEqual(create_res.status_code, 201)
+        owner_token = create_res.json().get("owner_token", "")
+        self.assertTrue(owner_token)
+
+        # Public room listing must hide protected rooms from unauthenticated / unapproved callers
+        self.assertEqual(self.client.get("/api/rooms").json()["rooms"], [])
+        self.assertEqual(
+            self.client.get("/api/rooms", headers={"X-Device-Id": "dev-stranger"}).json()["rooms"],
+            [],
+        )
+        self.assertEqual(
+            self.client.get(
+                "/api/rooms", headers={"X-Joined-Rooms": '["SEC901"]'}
+            ).json()["rooms"],
+            [],
+        )
+        # Owner can see their protected room via X-Owner-Token or X-Owner-Tokens
+        owner_rooms = self.client.get(
+            "/api/rooms", headers={"X-Owner-Token": owner_token}
+        ).json()["rooms"]
+        self.assertEqual([r["code"] for r in owner_rooms], ["SEC901"])
+        owner_map_rooms = self.client.get(
+            "/api/rooms", headers={"X-Owner-Tokens": f'{{"SEC901": "{owner_token}"}}'}
+        ).json()["rooms"]
+        self.assertEqual([r["code"] for r in owner_map_rooms], ["SEC901"])
+
+        # CSV export must reject unauthenticated / unapproved callers (403)
+        self.assertEqual(self.client.get("/api/rooms/SEC901/export.csv").status_code, 403)
+        self.assertEqual(
+            self.client.get(
+                "/api/rooms/SEC901/export.csv", headers={"X-Device-Id": "dev-stranger"}
+            ).status_code,
+            403,
+        )
+
+        # WebSocket must reject unauthenticated / unapproved callers
+        with self.assertRaises(Exception):
+            with self.client.websocket_connect("/ws/rooms/SEC901?player=Stranger"):
+                pass
+        with self.assertRaises(Exception):
+            with self.client.websocket_connect(
+                "/ws/rooms/SEC901?player=Stranger&device_id=dev-stranger"
+            ):
+                pass
+
+        # Request access -> device_id must NOT be leaked in response or owner snapshot
+        req_res = self.client.post(
+            "/api/rooms/SEC901/join-requests",
+            json={"device_id": "dev-member", "name": "Member X"},
+        )
+        self.assertEqual(req_res.status_code, 201)
+        self.assertNotIn("device_id", req_res.json()["request"])
+        req_id = req_res.json()["request"]["id"]
+
+        owner_snap = self.client.get(
+            "/api/rooms/SEC901", headers={"X-Owner-Token": owner_token}
+        ).json()
+        self.assertEqual(len(owner_snap["join_requests"]), 1)
+        self.assertNotIn("device_id", owner_snap["join_requests"][0])
+
+        # Approve Member X
+        approve_res = self.client.post(
+            f"/api/rooms/SEC901/join-requests/{req_id}/approve",
+            headers={"X-Owner-Token": owner_token},
+        )
+        self.assertEqual(approve_res.status_code, 200)
+        self.assertNotIn("device_id", approve_res.json()["request"])
+
+        # Approved device can now list the room, export CSV, and connect via WebSocket
+        approved_rooms = self.client.get(
+            "/api/rooms", headers={"X-Device-Id": "dev-member"}
+        ).json()["rooms"]
+        self.assertEqual([r["code"] for r in approved_rooms], ["SEC901"])
+        self.assertEqual(
+            self.client.get(
+                "/api/rooms/SEC901/export.csv", headers={"X-Device-Id": "dev-member"}
+            ).status_code,
+            200,
+        )
+
+        with self.client.websocket_connect(
+            "/ws/rooms/SEC901?player=Member%20X&device_id=dev-member"
+        ) as ws_member:
+            connected_msg = ws_member.receive_json()
+            self.assertEqual(connected_msg["event"], "connected")
+            self.assertFalse(connected_msg["snapshot"]["room"]["is_owner"])
+
+            # Revoking access immediately closes the active WebSocket and blocks future requests
+            reject_res = self.client.post(
+                f"/api/rooms/SEC901/join-requests/{req_id}/reject",
+                headers={"X-Owner-Token": owner_token},
+            )
+            self.assertEqual(reject_res.status_code, 200)
+            self.assertNotIn("device_id", reject_res.json()["request"])
+
+        self.assertEqual(
+            self.client.get("/api/rooms/SEC901", headers={"X-Device-Id": "dev-member"}).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.get(
+                "/api/rooms/SEC901/export.csv", headers={"X-Device-Id": "dev-member"}
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.get("/api/rooms", headers={"X-Device-Id": "dev-member"}).json()["rooms"],
+            [],
+        )
+
+    def test_room_notepad_persistence_auth_and_websocket_sync(self) -> None:
+        create_res = self.client.post(
+            "/api/rooms",
+            json={
+                "name": "Flat 303",
+                "members": ["Owner A", "Mate B"],
+                "code": "NOTE33",
+                "require_approval": True,
+            },
+        )
+        self.assertEqual(create_res.status_code, 201)
+        owner_token = create_res.json()["owner_token"]
+        self.assertEqual(create_res.json()["room"]["notepad"], "")
+
+        # Unauthenticated / unapproved devices cannot modify room notepad
+        denied = self.client.put(
+            "/api/rooms/NOTE33/notepad",
+            headers={"X-Device-Id": "dev-stranger"},
+            json={"notepad": "Hacked note", "updated_by": "Stranger"},
+        )
+        self.assertEqual(denied.status_code, 403)
+
+        # Approve Mate B
+        req_res = self.client.post(
+            "/api/rooms/NOTE33/join-requests",
+            json={"device_id": "dev-mate", "name": "Mate B"},
+        )
+        req_id = req_res.json()["request"]["id"]
+        self.client.post(
+            f"/api/rooms/NOTE33/join-requests/{req_id}/approve",
+            headers={"X-Owner-Token": owner_token},
+        )
+
+        # Owner connects via WS; approved Mate B updates notepad -> WS receives live notepad_updated
+        with self.client.websocket_connect(
+            f"/ws/rooms/NOTE33?player=Owner%20A&owner_token={owner_token}"
+        ) as ws_owner:
+            ws_owner.receive_json()  # connected
+            ws_owner.receive_json()  # presence_changed
+
+            put_res = self.client.put(
+                "/api/rooms/NOTE33/notepad",
+                headers={"X-Device-Id": "dev-mate"},
+                json={
+                    "notepad": "Need 2 water cans and dish soap",
+                    "updated_by": "Mate B",
+                },
+            )
+            self.assertEqual(put_res.status_code, 200)
+            note_data = put_res.json()["notepad"]
+            self.assertEqual(note_data["notepad"], "Need 2 water cans and dish soap")
+            self.assertEqual(note_data["notepad_updated_by"], "Mate B")
+
+            ws_msg = ws_owner.receive_json()
+            self.assertEqual(ws_msg["event"], "notepad_updated")
+            self.assertEqual(
+                ws_msg["snapshot"]["room"]["notepad"],
+                "Need 2 water cans and dish soap",
+            )
+
+        # Persisted in GET /api/rooms/{code}
+        snap = self.client.get(
+            "/api/rooms/NOTE33", headers={"X-Device-Id": "dev-mate"}
+        ).json()
+        self.assertEqual(snap["room"]["notepad"], "Need 2 water cans and dish soap")
+        self.assertEqual(snap["room"]["notepad_updated_by"], "Mate B")
+
+    def test_member_removal_requires_zero_balance_and_preserves_history(self) -> None:
+        create_res = self.client.post(
+            "/api/rooms",
+            json={
+                "name": "Flat 505",
+                "members": ["Alice", "Bob", "Carol"],
+                "code": "ZERO55",
+                "claim_owner": True,
+            },
+        )
+        self.assertEqual(create_res.status_code, 201)
+        owner_token = create_res.json()["owner_token"]
+        members = {m["name"]: m["id"] for m in create_res.json()["members"]}
+
+        # Alice pays 300 split equally among Alice, Bob, Carol (each share 100)
+        tx_res = self.client.post(
+            "/api/rooms/ZERO55/transactions",
+            json={
+                "paid_by_member_id": members["Alice"],
+                "title": "Rent",
+                "amount": 300.0,
+                "tx_date": "2026-12-16",
+            },
+        )
+        self.assertEqual(tx_res.status_code, 201)
+
+        # Bob has net -100 -> cannot remove without force
+        unsettled_del = self.client.delete(
+            f"/api/rooms/ZERO55/members/{members['Bob']}",
+            headers={"X-Owner-Token": owner_token},
+        )
+        self.assertEqual(unsettled_del.status_code, 400)
+
+        # Bob settles 100 to Alice -> Bob's net goes to 0
+        settle_res = self.client.post(
+            "/api/rooms/ZERO55/transactions",
+            headers={"X-Owner-Token": owner_token},
+            json={
+                "paid_by_member_id": members["Bob"],
+                "title": "Settle up",
+                "amount": 100.0,
+                "tx_date": "2026-12-16",
+                "tx_type": "settlement",
+                "split_member_ids": [members["Alice"]],
+            },
+        )
+        self.assertEqual(settle_res.status_code, 201)
+
+        # Now Bob's balance is 0 -> removing Bob succeeds without force and preserves Alice/Carol balances & ledger
+        settled_del = self.client.delete(
+            f"/api/rooms/ZERO55/members/{members['Bob']}",
+            headers={"X-Owner-Token": owner_token},
+        )
+        self.assertEqual(settled_del.status_code, 200)
+
+        snap = self.client.get(
+            "/api/rooms/ZERO55", headers={"X-Owner-Token": owner_token}
+        ).json()
+        self.assertEqual([m["name"] for m in snap["members"]], ["Alice", "Carol"])
+        self.assertEqual(snap["summary"]["total_expense"], 300.0)
+        bal = {b["name"]: b["net_cents"] for b in snap["balances"]}
+        self.assertEqual(bal["Alice"], 10000)
+        self.assertEqual(bal["Carol"], -10000)
+
+        # Re-adding Bob reactivates cleanly
+        readd = self.client.post(
+            "/api/rooms/ZERO55/members",
+            headers={"X-Owner-Token": owner_token},
+            json={"name": "Bob"},
+        )
+        self.assertEqual(readd.status_code, 201)
 
 
 if __name__ == "__main__":

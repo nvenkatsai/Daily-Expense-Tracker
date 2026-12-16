@@ -520,6 +520,9 @@ def init_db() -> None:
                 owner_name VARCHAR(40) NOT NULL DEFAULT '',
                 owner_token VARCHAR(64) NOT NULL DEFAULT '',
                 require_approval TINYINT(1) NOT NULL DEFAULT 0,
+                notepad VARCHAR(2000) NOT NULL DEFAULT '',
+                notepad_updated_by VARCHAR(40) NOT NULL DEFAULT '',
+                notepad_updated_at VARCHAR(40) NOT NULL DEFAULT '',
                 created_at VARCHAR(40) NOT NULL
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
             """,
@@ -544,6 +547,7 @@ def init_db() -> None:
                 room_code VARCHAR(16) NOT NULL,
                 name VARCHAR(40) NOT NULL,
                 color VARCHAR(16) NOT NULL,
+                is_active TINYINT(1) NOT NULL DEFAULT 1,
                 created_at VARCHAR(40) NOT NULL,
                 UNIQUE KEY uq_room_member (room_code, name),
                 INDEX idx_members_room (room_code),
@@ -614,6 +618,26 @@ def init_db() -> None:
                     session.execute(
                         "ALTER TABLE rooms ADD COLUMN require_approval TINYINT(1) NOT NULL DEFAULT 0"
                     )
+                if "notepad" not in cols:
+                    session.execute(
+                        "ALTER TABLE rooms ADD COLUMN notepad VARCHAR(2000) NOT NULL DEFAULT ''"
+                    )
+                if "notepad_updated_by" not in cols:
+                    session.execute(
+                        "ALTER TABLE rooms ADD COLUMN notepad_updated_by VARCHAR(40) NOT NULL DEFAULT ''"
+                    )
+                if "notepad_updated_at" not in cols:
+                    session.execute(
+                        "ALTER TABLE rooms ADD COLUMN notepad_updated_at VARCHAR(40) NOT NULL DEFAULT ''"
+                    )
+                member_cols = {
+                    str(r["Field"]).lower()
+                    for r in session.execute("SHOW COLUMNS FROM members").fetchall()
+                }
+                if "is_active" not in member_cols:
+                    session.execute(
+                        "ALTER TABLE members ADD COLUMN is_active TINYINT(1) NOT NULL DEFAULT 1"
+                    )
 
         try:
             _apply_mysql_schema()
@@ -651,6 +675,9 @@ def init_db() -> None:
                 owner_name TEXT NOT NULL DEFAULT '',
                 owner_token TEXT NOT NULL DEFAULT '',
                 require_approval INTEGER NOT NULL DEFAULT 0,
+                notepad TEXT NOT NULL DEFAULT '',
+                notepad_updated_by TEXT NOT NULL DEFAULT '',
+                notepad_updated_at TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL
             );
 
@@ -670,6 +697,7 @@ def init_db() -> None:
                 room_code TEXT NOT NULL REFERENCES rooms(code) ON DELETE CASCADE,
                 name TEXT NOT NULL,
                 color TEXT NOT NULL,
+                is_active INTEGER NOT NULL DEFAULT 1,
                 created_at TEXT NOT NULL,
                 UNIQUE(room_code, name)
             );
@@ -718,6 +746,26 @@ def init_db() -> None:
             session.conn.execute(
                 "ALTER TABLE rooms ADD COLUMN require_approval INTEGER NOT NULL DEFAULT 0"
             )
+        if "notepad" not in sqlite_cols:
+            session.conn.execute(
+                "ALTER TABLE rooms ADD COLUMN notepad TEXT NOT NULL DEFAULT ''"
+            )
+        if "notepad_updated_by" not in sqlite_cols:
+            session.conn.execute(
+                "ALTER TABLE rooms ADD COLUMN notepad_updated_by TEXT NOT NULL DEFAULT ''"
+            )
+        if "notepad_updated_at" not in sqlite_cols:
+            session.conn.execute(
+                "ALTER TABLE rooms ADD COLUMN notepad_updated_at TEXT NOT NULL DEFAULT ''"
+            )
+        member_sqlite_cols = {
+            str(r["name"]).lower()
+            for r in session.conn.execute("PRAGMA table_info(members)").fetchall()
+        }
+        if "is_active" not in member_sqlite_cols:
+            session.conn.execute(
+                "ALTER TABLE members ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1"
+            )
 
 
 def split_amount_equally(total_cents: int, member_ids: list[int]) -> list[tuple[int, int]]:
@@ -747,7 +795,7 @@ def create_room(
         raise ValueError("Room name cannot be empty.")
     clean_currency = (currency or "₹").strip()[:4] or "₹"
     clean_owner_name = owner_name.strip()[:40]
-    owner_token = secrets.token_urlsafe(24) if claim_owner else ""
+    owner_token = secrets.token_urlsafe(24) if (claim_owner or require_approval) else ""
     approval_flag = 1 if require_approval else 0
     now = utc_now_iso()
 
@@ -802,6 +850,9 @@ def create_room(
         "currency": clean_currency,
         "owner_name": clean_owner_name,
         "require_approval": bool(approval_flag),
+        "notepad": "",
+        "notepad_updated_by": "",
+        "notepad_updated_at": "",
         "created_at": now,
         "has_owner_lock": bool(owner_token),
     }
@@ -816,7 +867,7 @@ def get_room_with_owner_check(
     """Fetch room metadata and verify owner token in a single query."""
     with get_conn() as conn:
         row = conn.execute(
-            "SELECT code, name, currency, owner_name, owner_token, require_approval, created_at FROM rooms WHERE code = ?",
+            "SELECT code, name, currency, owner_name, owner_token, require_approval, notepad, notepad_updated_by, notepad_updated_at, created_at FROM rooms WHERE code = ?",
             (room_code.strip().upper(),),
         ).fetchone()
         if not row:
@@ -839,6 +890,33 @@ def get_room_row(room_code: str) -> dict[str, Any] | None:
     return data
 
 
+def update_room_notepad(
+    room_code: str,
+    notepad: str,
+    updated_by: str = "",
+) -> dict[str, Any]:
+    """Update the shared room notepad text and audit metadata."""
+    code = room_code.strip().upper()
+    clean_note = notepad.replace("\r\n", "\n")[:2000]
+    clean_author = updated_by.strip()[:40]
+    now = utc_now_iso()
+
+    with get_conn() as conn:
+        existing = conn.execute("SELECT 1 FROM rooms WHERE code = ?", (code,)).fetchone()
+        if not existing:
+            raise LookupError(f"Room '{code}' not found.")
+        conn.execute(
+            "UPDATE rooms SET notepad = ?, notepad_updated_by = ?, notepad_updated_at = ? WHERE code = ?",
+            (clean_note, clean_author, now, code),
+        )
+    return {
+        "room_code": code,
+        "notepad": clean_note,
+        "notepad_updated_by": clean_author,
+        "notepad_updated_at": now,
+    }
+
+
 def is_room_owner(room_code: str, provided_token: str | None) -> bool:
     """Return True if the room has no owner lock or the token matches the room creator."""
     with get_conn() as conn:
@@ -857,15 +935,35 @@ def is_room_owner(room_code: str, provided_token: str | None) -> bool:
         return secrets.compare_digest(stored, candidate)
 
 
-def list_rooms() -> list[dict[str, Any]]:
-    """List all rooms persisted in the database with member and expense summaries."""
+def list_rooms(
+    device_id: str | None = None,
+    owner_tokens: dict[str, str] | None = None,
+    single_owner_token: str | None = None,
+    joined_codes: set[str] | list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """List rooms visible to the caller (owned, approved, or previously joined by code/link)."""
+    clean_dev = (device_id or "").strip()[:64]
+    clean_single = (single_owner_token or "").strip()
+    token_map = owner_tokens or {}
+    known_codes = {str(c).strip().upper() for c in (joined_codes or ()) if str(c).strip()}
+
     with get_conn() as conn:
+        approved_codes: set[str] = set()
+        if clean_dev:
+            acc_rows = conn.execute(
+                "SELECT room_code FROM room_access WHERE device_id = ? AND status = 'approved'",
+                (clean_dev,),
+            ).fetchall()
+            approved_codes = {str(r["room_code"]).upper() for r in acc_rows}
+
         rows = conn.execute(
             """
             SELECT
                 r.code,
                 r.name,
                 r.currency,
+                r.require_approval,
+                r.owner_token,
                 r.created_at,
                 COALESCE(mc.cnt, 0) AS member_count,
                 COALESCE(tc.tx_cnt, 0) AS transaction_count,
@@ -874,6 +972,7 @@ def list_rooms() -> list[dict[str, Any]]:
             LEFT JOIN (
                 SELECT room_code, COUNT(*) AS cnt
                 FROM members
+                WHERE is_active = 1
                 GROUP BY room_code
             ) mc ON mc.room_code = r.code
             LEFT JOIN (
@@ -887,18 +986,31 @@ def list_rooms() -> list[dict[str, Any]]:
             ORDER BY r.created_at DESC
             """
         ).fetchall()
-        return [
-            {
-                "code": r["code"],
-                "name": r["name"],
-                "currency": r["currency"],
-                "created_at": r["created_at"],
-                "member_count": int(r["member_count"]),
-                "transaction_count": int(r["transaction_count"]),
-                "total_expense": round(int(r["total_expense_cents"]) / 100, 2),
-            }
-            for r in rows
-        ]
+
+        visible: list[dict[str, Any]] = []
+        for r in rows:
+            code = str(r["code"]).upper()
+            stored_tok = str(r["owner_token"] or "")
+            cand_tok = token_map.get(code) or clean_single
+            is_owner = bool(stored_tok and cand_tok and secrets.compare_digest(stored_tok, cand_tok))
+            if r["require_approval"]:
+                if not is_owner and code not in approved_codes:
+                    continue
+            else:
+                if not is_owner and code not in approved_codes and code not in known_codes:
+                    continue
+            visible.append(
+                {
+                    "code": r["code"],
+                    "name": r["name"],
+                    "currency": r["currency"],
+                    "created_at": r["created_at"],
+                    "member_count": int(r["member_count"]),
+                    "transaction_count": int(r["transaction_count"]),
+                    "total_expense": round(int(r["total_expense_cents"]) / 100, 2),
+                }
+            )
+        return visible
 
 
 def get_db_status() -> dict[str, Any]:
@@ -929,13 +1041,13 @@ def get_db_status() -> dict[str, Any]:
 
 
 def list_members(room_code: str) -> list[dict[str, Any]]:
-    """Return all members in a room ordered by join time."""
+    """Return all active members in a room ordered by join time."""
     with get_conn() as conn:
         rows = conn.execute(
             """
             SELECT id, room_code, name, color, created_at
             FROM members
-            WHERE room_code = ?
+            WHERE room_code = ? AND is_active = 1
             ORDER BY id ASC
             """,
             (room_code.strip().upper(),),
@@ -944,7 +1056,7 @@ def list_members(room_code: str) -> list[dict[str, Any]]:
 
 
 def add_member(room_code: str, name: str, color: str | None = None) -> dict[str, Any]:
-    """Add a new squad member to a room."""
+    """Add a new squad member to a room (or reactivate an archived member)."""
     code = room_code.strip().upper()
     clean_name = name.strip()
     if not clean_name:
@@ -956,18 +1068,37 @@ def add_member(room_code: str, name: str, color: str | None = None) -> dict[str,
             raise LookupError(f"Room '{code}' not found.")
 
         existing = conn.execute(
-            "SELECT id, room_code, name, color, created_at FROM members WHERE room_code = ? AND LOWER(name) = LOWER(?)",
+            "SELECT id, room_code, name, color, is_active, created_at FROM members WHERE room_code = ? AND LOWER(name) = LOWER(?)",
             (code, clean_name),
         ).fetchone()
         if existing:
-            raise ValueError(f"'{clean_name}' is already in this room.")
+            if existing["is_active"]:
+                raise ValueError(f"'{clean_name}' is already in this room.")
+            count_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM members WHERE room_code = ? AND is_active = 1",
+                (code,),
+            ).fetchone()
+            idx = int(count_row["cnt"]) if count_row else 0
+            chosen_color = (color or "").strip() or str(existing["color"] or PLAYER_COLORS[idx % len(PLAYER_COLORS)])
+            conn.execute(
+                "UPDATE members SET is_active = 1, color = ? WHERE id = ?",
+                (chosen_color, existing["id"]),
+            )
+            row = conn.execute(
+                "SELECT id, room_code, name, color, created_at FROM members WHERE id = ?",
+                (existing["id"],),
+            ).fetchone()
+            return dict(row)
 
-        count_row = conn.execute("SELECT COUNT(*) AS cnt FROM members WHERE room_code = ?", (code,)).fetchone()
+        count_row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM members WHERE room_code = ? AND is_active = 1",
+            (code,),
+        ).fetchone()
         idx = int(count_row["cnt"]) if count_row else 0
         chosen_color = (color or "").strip() or PLAYER_COLORS[idx % len(PLAYER_COLORS)]
         now = utc_now_iso()
         cur = conn.execute(
-            "INSERT INTO members (room_code, name, color, created_at) VALUES (?, ?, ?, ?)",
+            "INSERT INTO members (room_code, name, color, is_active, created_at) VALUES (?, ?, ?, 1, ?)",
             (code, clean_name, chosen_color, now),
         )
         row = conn.execute(
@@ -1042,7 +1173,7 @@ def list_room_access_requests(room_code: str) -> list[dict[str, Any]]:
     with get_conn() as conn:
         rows = conn.execute(
             """
-            SELECT id, room_code, device_id, requester_name, status, created_at, updated_at
+            SELECT id, room_code, requester_name, status, created_at, updated_at
             FROM room_access
             WHERE room_code = ? AND status IN ('pending', 'approved')
             ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, id DESC
@@ -1074,17 +1205,24 @@ def decide_room_access(room_code: str, request_id: int, approve: bool) -> dict[s
         if approve:
             r_name = str(req["requester_name"]).strip()
             existing_member = conn.execute(
-                "SELECT 1 FROM members WHERE room_code = ? AND LOWER(name) = LOWER(?)",
+                "SELECT id, is_active FROM members WHERE room_code = ? AND LOWER(name) = LOWER(?)",
                 (code, r_name),
             ).fetchone()
-            if not existing_member and r_name:
+            if existing_member:
+                if not existing_member["is_active"]:
+                    conn.execute(
+                        "UPDATE members SET is_active = 1 WHERE id = ?",
+                        (existing_member["id"],),
+                    )
+            elif r_name:
                 count_row = conn.execute(
-                    "SELECT COUNT(*) AS cnt FROM members WHERE room_code = ?", (code,)
+                    "SELECT COUNT(*) AS cnt FROM members WHERE room_code = ? AND is_active = 1",
+                    (code,),
                 ).fetchone()
                 idx = int(count_row["cnt"]) if count_row else 0
                 color = PLAYER_COLORS[idx % len(PLAYER_COLORS)]
                 conn.execute(
-                    "INSERT INTO members (room_code, name, color, created_at) VALUES (?, ?, ?, ?)",
+                    "INSERT INTO members (room_code, name, color, is_active, created_at) VALUES (?, ?, ?, 1, ?)",
                     (code, r_name, color, now),
                 )
 
@@ -1096,34 +1234,62 @@ def decide_room_access(room_code: str, request_id: int, approve: bool) -> dict[s
 
 
 def remove_member(room_code: str, member_id: int, force: bool = False) -> dict[str, Any]:
-    """Remove a member (protected if they have transactions unless force=True)."""
+    """Remove a member (protected when unsettled unless force=True; archives settled members to preserve ledger)."""
     code = room_code.strip().upper()
     with get_conn() as conn:
         member = conn.execute(
-            "SELECT id, room_code, name, color, created_at FROM members WHERE id = ? AND room_code = ?",
+            "SELECT id, room_code, name, color, created_at FROM members WHERE id = ? AND room_code = ? AND is_active = 1",
             (member_id, code),
         ).fetchone()
         if not member:
             raise LookupError("Member not found in this room.")
 
-        if not force:
-            used_paid = conn.execute(
-                "SELECT 1 FROM transactions WHERE paid_by_member_id = ? LIMIT 1", (member_id,)
-            ).fetchone()
-            used_split = conn.execute(
-                "SELECT 1 FROM transaction_splits WHERE member_id = ? LIMIT 1", (member_id,)
-            ).fetchone()
-            if used_paid or used_split:
-                raise ValueError(
-                    f"Cannot remove '{member['name']}' because they are part of existing transactions."
-                )
+        used_paid = conn.execute(
+            "SELECT 1 FROM transactions WHERE paid_by_member_id = ? LIMIT 1", (member_id,)
+        ).fetchone()
+        used_split = conn.execute(
+            "SELECT 1 FROM transaction_splits WHERE member_id = ? LIMIT 1", (member_id,)
+        ).fetchone()
+        has_txs = bool(used_paid or used_split)
 
+        archive_instead_of_delete = False
+        if has_txs:
+            paid_row = conn.execute(
+                "SELECT COALESCE(SUM(amount_cents), 0) AS total FROM transactions WHERE room_code = ? AND paid_by_member_id = ?",
+                (code, member_id),
+            ).fetchone()
+            share_row = conn.execute(
+                """
+                SELECT COALESCE(SUM(ts.share_cents), 0) AS total
+                FROM transaction_splits ts
+                JOIN transactions t ON t.id = ts.transaction_id
+                WHERE t.room_code = ? AND ts.member_id = ?
+                """,
+                (code, member_id),
+            ).fetchone()
+            net_cents = int(paid_row["total"] or 0) - int(share_row["total"] or 0)
+            if net_cents != 0 and not force:
+                raise ValueError(
+                    f"Cannot remove '{member['name']}' because they are part of existing transactions with an unsettled balance."
+                )
+            if net_cents == 0:
+                archive_instead_of_delete = True
+
+        revoked_rows = conn.execute(
+            "SELECT device_id FROM room_access WHERE room_code = ? AND LOWER(requester_name) = LOWER(?)",
+            (code, str(member["name"])),
+        ).fetchall()
         conn.execute(
             "DELETE FROM room_access WHERE room_code = ? AND LOWER(requester_name) = LOWER(?)",
             (code, str(member["name"])),
         )
-        conn.execute("DELETE FROM members WHERE id = ?", (member_id,))
-        return dict(member)
+        if archive_instead_of_delete:
+            conn.execute("UPDATE members SET is_active = 0 WHERE id = ?", (member_id,))
+        else:
+            conn.execute("DELETE FROM members WHERE id = ?", (member_id,))
+        result = dict(member)
+        result["_revoked_device_ids"] = [str(r["device_id"]) for r in revoked_rows if r["device_id"]]
+        return result
 
 
 def create_transaction(
@@ -1162,7 +1328,7 @@ def create_transaction(
                 raise LookupError(f"Room '{code}' not found.")
 
         members_rows = conn.execute(
-            "SELECT id, name, color FROM members WHERE room_code = ? ORDER BY id ASC",
+            "SELECT id, name, color FROM members WHERE room_code = ? AND is_active = 1 ORDER BY id ASC",
             (code,),
         ).fetchall()
         member_map = {int(r["id"]): dict(r) for r in members_rows}

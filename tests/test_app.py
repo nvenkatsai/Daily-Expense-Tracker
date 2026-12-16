@@ -836,6 +836,133 @@ class SquadRoomAppTest(unittest.TestCase):
         )
         self.assertEqual(readd.status_code, 201)
 
+    def test_edit_transaction_after_broadcast_and_equal_split_ui(self) -> None:
+        # Verify equal split selector & edit modal are served (without custom split or recurring UI)
+        home = self.client.get("/")
+        self.assertEqual(home.status_code, 200)
+        self.assertIn("splitOptionsBox", home.text)
+        self.assertIn("splitMemberChips", home.text)
+        self.assertIn("editTxModal", home.text)
+        self.assertNotIn("splitModeCustomBtn", home.text)
+        self.assertNotIn("recurringBillForm", home.text)
+
+        create_res = self.client.post(
+            "/api/rooms",
+            json={
+                "name": "Flat 707",
+                "members": ["Alice", "Bob", "Carol"],
+                "code": "EDIT77",
+                "require_approval": True,
+            },
+        )
+        self.assertEqual(create_res.status_code, 201)
+        owner_token = create_res.json()["owner_token"]
+        members = {m["name"]: m["id"] for m in create_res.json()["members"]}
+
+        # Approve Bob
+        req_id = self.client.post(
+            "/api/rooms/EDIT77/join-requests",
+            json={"device_id": "dev-bob", "name": "Bob"},
+        ).json()["request"]["id"]
+        self.client.post(
+            f"/api/rooms/EDIT77/join-requests/{req_id}/approve",
+            headers={"X-Owner-Token": owner_token},
+        )
+
+        # Bob broadcasts an expense split across all 3
+        tx_res = self.client.post(
+            "/api/rooms/EDIT77/transactions",
+            headers={"X-Device-Id": "dev-bob"},
+            json={
+                "paid_by_member_id": members["Bob"],
+                "title": "Groceries",
+                "amount": 300.0,
+                "tx_date": "2026-12-16",
+                "category": "Groceries",
+            },
+        )
+        self.assertEqual(tx_res.status_code, 201)
+        tx_id = tx_res.json()["transaction"]["id"]
+
+        # Unapproved stranger cannot edit
+        self.assertEqual(
+            self.client.put(
+                f"/api/rooms/EDIT77/transactions/{tx_id}",
+                headers={"X-Device-Id": "dev-stranger"},
+                json={
+                    "paid_by_member_id": members["Alice"],
+                    "title": "Hacked",
+                    "amount": 10.0,
+                },
+            ).status_code,
+            403,
+        )
+
+        # Owner connects via WS; Bob edits the broadcasted expense to ₹200 split between Alice & Bob only
+        with self.client.websocket_connect(
+            f"/ws/rooms/EDIT77?player=Alice&owner_token={owner_token}"
+        ) as ws:
+            ws.receive_json()  # connected
+            ws.receive_json()  # presence_changed
+
+            edit_res = self.client.put(
+                f"/api/rooms/EDIT77/transactions/{tx_id}",
+                headers={"X-Device-Id": "dev-bob"},
+                json={
+                    "paid_by_member_id": members["Alice"],
+                    "title": "Milk & Bread",
+                    "amount": 200.0,
+                    "tx_date": "2026-12-15",
+                    "category": "Food",
+                    "split_member_ids": [members["Alice"], members["Bob"]],
+                },
+            )
+            self.assertEqual(edit_res.status_code, 200)
+            updated_tx = edit_res.json()["transaction"]
+            self.assertEqual(updated_tx["title"], "Milk & Bread")
+            self.assertEqual(updated_tx["amount"], 200.0)
+            self.assertEqual(updated_tx["paid_by_name"], "Alice")
+
+            snap = edit_res.json()["snapshot"]
+            self.assertEqual(snap["summary"]["total_expense"], 200.0)
+            bal = {b["name"]: b["net_cents"] for b in snap["balances"]}
+            self.assertEqual(bal["Alice"], 10000)
+            self.assertEqual(bal["Bob"], -10000)
+            self.assertEqual(bal["Carol"], 0)
+
+            ws_msg = ws.receive_json()
+            self.assertEqual(ws_msg["event"], "tx_updated")
+            self.assertEqual(ws_msg["payload"]["transaction"]["title"], "Milk & Bread")
+
+        # Settlement created by owner cannot be edited by non-owner
+        settle_res = self.client.post(
+            "/api/rooms/EDIT77/transactions",
+            headers={"X-Owner-Token": owner_token},
+            json={
+                "paid_by_member_id": members["Bob"],
+                "title": "Settle up",
+                "amount": 100.0,
+                "tx_date": "2026-12-16",
+                "tx_type": "settlement",
+                "split_member_ids": [members["Alice"]],
+            },
+        )
+        self.assertEqual(settle_res.status_code, 201)
+        settle_id = settle_res.json()["transaction"]["id"]
+
+        self.assertEqual(
+            self.client.put(
+                f"/api/rooms/EDIT77/transactions/{settle_id}",
+                headers={"X-Device-Id": "dev-bob"},
+                json={
+                    "paid_by_member_id": members["Bob"],
+                    "title": "Settle up",
+                    "amount": 50.0,
+                },
+            ).status_code,
+            403,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -83,6 +83,16 @@ class UpdateNotepadRequest(BaseModel):
     updated_by: str = Field(default="", max_length=40)
 
 
+class UpdateTransactionRequest(BaseModel):
+    paid_by_member_id: int
+    title: str = Field(..., min_length=1, max_length=120)
+    amount: float = Field(..., gt=0)
+    tx_date: str | None = None
+    category: str = Field(default="General", max_length=40)
+    notes: str = Field(default="", max_length=300)
+    split_member_ids: list[int] | None = None
+
+
 class RoomConnectionManager:
     """Tracks live WebSocket connections per room, player presence, and auth metadata."""
 
@@ -823,6 +833,77 @@ async def delete_transaction_endpoint(
     if snap is None:
         return {"deleted": deleted}
     return {"deleted": deleted, "snapshot": snap}
+
+
+@app.put("/api/rooms/{code}/transactions/{tx_id}")
+async def update_transaction_endpoint(
+    code: str, tx_id: int, req: UpdateTransactionRequest, request: Request
+) -> Any:
+    """Update an existing transaction and broadcast the updated ledger to the room."""
+    tx_date = (req.tx_date or "").strip() or date.today().isoformat()
+    try:
+        amount_cents = to_cents(req.amount)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    lite = request.headers.get("X-Lite-Response") == "1" and not manager.has_connections(code)
+
+    def _work() -> tuple[dict[str, Any] | None, dict[str, Any] | None, JSONResponse | None]:
+        room, is_owner, denied = _check_room_access(code, request)
+        if denied is not None:
+            return None, None, denied
+        existing = database.get_transaction(code, tx_id)
+        if not existing:
+            raise LookupError("Transaction not found in this room.")
+        if existing.get("tx_type") == "settlement" and not is_owner:
+            raise HTTPException(
+                status_code=403,
+                detail="Only the flat owner who created this room can edit settlements.",
+            )
+        updated = database.update_transaction(
+            room_code=code,
+            tx_id=tx_id,
+            paid_by_member_id=req.paid_by_member_id,
+            title=req.title,
+            amount_cents=amount_cents,
+            tx_date=tx_date,
+            category=req.category,
+            notes=req.notes,
+            split_member_ids=req.split_member_ids,
+        )
+        snap = (
+            None
+            if lite
+            else settlement.build_room_snapshot(
+                code,
+                online_members=manager.online_players(code),
+                is_owner=is_owner,
+                room=room,
+            )
+        )
+        return updated, snap, None
+
+    try:
+        updated, snap, denied = await asyncio.to_thread(_run_with_schema_retry, _work)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if denied is not None:
+        return denied
+    assert updated is not None
+
+    if snap is not None and manager.has_connections(code):
+        await manager.broadcast_room_update(
+            code,
+            "tx_updated",
+            {"transaction": updated},
+            snapshot=_broadcast_view_of_snapshot(snap),
+        )
+    if snap is None:
+        return {"transaction": updated}
+    return {"transaction": updated, "snapshot": snap}
 
 
 @app.get("/api/rooms/{code}/export.csv")

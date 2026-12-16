@@ -1,5 +1,6 @@
 <!DOCTYPE html>
 <html lang="en">
+
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -8,15 +9,11 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link
     href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700;800&family=Space+Grotesk:wght@600;700;800&display=swap"
-    rel="stylesheet"
-    media="print"
-    onload="this.media='all'"
-  />
+    rel="stylesheet" media="print" onload="this.media='all'" />
   <noscript>
     <link
       href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700;800&family=Space+Grotesk:wght@600;700;800&display=swap"
-      rel="stylesheet"
-    />
+      rel="stylesheet" />
   </noscript>
   <link rel="stylesheet" href="/static/styles.css" />
   <script>
@@ -59,7 +56,7 @@
                 if (r && r.code) joinedCodes.add(String(r.code).trim().toUpperCase());
               }
             }
-          } catch {}
+          } catch { }
           for (let i = 0; i < localStorage.length; i++) {
             const k = localStorage.key(i);
             if (!k) continue;
@@ -93,10 +90,11 @@
             return data;
           });
         }
-      } catch {}
+      } catch { }
     })();
   </script>
 </head>
+
 <body>
   <div class="bg-grid" aria-hidden="true"></div>
 
@@ -110,7 +108,8 @@
         <span class="pulse-dot"></span>
         <span>DAILY EXPENSE TRACKER (DET)</span>
       </div>
-      <h1 id="lobbyHeroTitle"><span id="heroFlatPrefix">FLAT </span><span id="heroFlatNumber" class="accent">101</span></h1>
+      <h1 id="lobbyHeroTitle"><span id="heroFlatPrefix">FLAT </span><span id="heroFlatNumber" class="accent">101</span>
+      </h1>
       <p class="subtitle">
         Drop into a shared flat ledger with your flatmates. Log daily flat expenses,
         split fairly across any squad size, and watch every rupee update live for everyone.
@@ -127,14 +126,8 @@
         <form id="createRoomForm" class="stack-form">
           <div class="form-row">
             <label for="roomNameInput">Flat Number</label>
-            <input
-              id="roomNameInput"
-              type="text"
-              placeholder="e.g. 402 or Flat 402"
-              value="101"
-              required
-              maxlength="60"
-            />
+            <input id="roomNameInput" type="text" placeholder="e.g. 402 or Flat 402" value="101" required
+              maxlength="60" />
           </div>
 
           <div class="two-col">
@@ -150,25 +143,16 @@
             </div>
             <div class="form-row">
               <label for="customCodeInput">Flat Code (Optional)</label>
-              <input
-                id="customCodeInput"
-                type="text"
-                placeholder="Auto (e.g. BG7X4K)"
-                maxlength="12"
-                style="text-transform: uppercase;"
-              />
+              <input id="customCodeInput" type="text" placeholder="Auto (e.g. BG7X4K)" maxlength="12"
+                style="text-transform: uppercase;" />
             </div>
           </div>
 
           <div class="form-row">
             <label>Squad Members (add as many as you want)</label>
             <div class="inline-add">
-              <input
-                id="newLobbyMemberInput"
-                type="text"
-                placeholder="Add person name (e.g. Person D)"
-                maxlength="40"
-              />
+              <input id="newLobbyMemberInput" type="text" placeholder="Add person name (e.g. Person D)"
+                maxlength="40" />
               <button type="button" id="addLobbyMemberBtn" class="btn btn-secondary">
                 + Add
               </button>
@@ -191,14 +175,8 @@
         <form id="joinRoomForm" class="stack-form">
           <div class="form-row">
             <label for="joinCodeInput">Custom Flat Code</label>
-            <input
-              id="joinCodeInput"
-              type="text"
-              placeholder="Enter 6-char code (e.g. BG7X4K)"
-              required
-              maxlength="12"
-              class="code-input"
-            />
+            <input id="joinCodeInput" type="text" placeholder="Enter 6-char code (e.g. BG7X4K)" required maxlength="12"
+              class="code-input" />
           </div>
           <button type="submit" class="btn btn-emerald btn-lg">
             JOIN LIVE FLAT
@@ -230,19 +208,14 @@
       </div>
 
       <p class="gate-copy">
-        First-time entry requires the Flat Admin's approval. Once approved, this device logs right in automatically every time.
+        First-time entry requires the Flat Admin's approval. Once approved, this device logs right in automatically
+        every time.
       </p>
 
       <form id="joinRequestForm" class="stack-form">
         <div class="form-row">
           <label for="gatePlayerName">Your Name</label>
-          <input
-            id="gatePlayerName"
-            type="text"
-            placeholder="Enter your name (e.g. Rahul)"
-            required
-            maxlength="40"
-          />
+          <input id="gatePlayerName" type="text" placeholder="Enter your name (e.g. Rahul)" required maxlength="40" />
         </div>
         <button type="submit" id="requestApprovalBtn" class="btn btn-primary btn-lg">
           REQUEST ADMIN APPROVAL
@@ -277,11 +250,17 @@
             <span>CODE:</span>
             <strong id="hudRoomCode">------</strong>
             <button type="button" id="copyCodeBtn" class="icon-mini-btn" title="Copy Flat Code">
-              <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+              <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+                <rect x="9" y="9" width="13" height="13" rx="2"></rect>
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+              </svg>
               Copy
             </button>
             <button type="button" id="copyLinkBtn" class="icon-mini-btn" title="Copy Shareable Link">
-              <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path></svg>
+              <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path>
+                <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path>
+              </svg>
               Link
             </button>
           </div>
@@ -302,11 +281,19 @@
         </div>
 
         <button type="button" id="exportCsvBtn" class="btn btn-secondary btn-sm">
-          <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
+          <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+            <polyline points="7 10 12 15 17 10"></polyline>
+            <line x1="12" y1="15" x2="12" y2="3"></line>
+          </svg>
           Export CSV
         </button>
         <button type="button" id="leaveRoomBtn" class="btn btn-ghost btn-sm">
-          <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path><polyline points="16 17 21 12 16 7"></polyline><line x1="21" y1="12" x2="9" y2="12"></line></svg>
+          <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
+            <polyline points="16 17 21 12 16 7"></polyline>
+            <line x1="21" y1="12" x2="9" y2="12"></line>
+          </svg>
           Switch Flat
         </button>
       </div>
@@ -336,15 +323,8 @@
             <div class="two-col">
               <div class="form-row">
                 <label for="txAmount">Amount (<span class="curr-sym">₹</span>)</label>
-                <input
-                  id="txAmount"
-                  type="number"
-                  step="0.01"
-                  min="0.01"
-                  placeholder="0.00"
-                  required
-                  class="amount-input"
-                />
+                <input id="txAmount" type="number" step="0.01" min="0.01" placeholder="0.00" required
+                  class="amount-input" />
               </div>
               <div class="form-row">
                 <label for="txDate">Date</label>
@@ -355,18 +335,23 @@
             <div class="two-col">
               <div class="form-row">
                 <label for="txTitle">Description</label>
-                <input
-                  id="txTitle"
-                  type="text"
-                  placeholder="What was spent for the flat?"
-                  required
-                  maxlength="120"
-                />
+                <input id="txTitle" type="text" placeholder="What was spent for the flat?" required maxlength="120" />
               </div>
               <div class="form-row">
                 <label for="txPaidBy">Paid By</label>
                 <select id="txPaidBy" required></select>
               </div>
+            </div>
+
+            <div class="split-box" id="splitOptionsBox">
+              <div class="split-box-head">
+                <div class="split-box-title">
+                  <span>Split Among</span>
+                  <span id="splitSummaryText" class="muted-text split-summary">All equal</span>
+                </div>
+                <button type="button" id="splitSelectAllBtn" class="link-btn">Select All</button>
+              </div>
+              <div id="splitMemberChips" class="split-member-chips"></div>
             </div>
 
             <button type="submit" class="btn btn-primary btn-lg">
@@ -396,13 +381,8 @@
             <span id="notepadStatus" class="muted-text notepad-status">Saved</span>
           </div>
           <form id="roomNotepadForm" class="stack-form">
-            <textarea
-              id="roomNotepadInput"
-              class="notepad-textarea"
-              rows="4"
-              maxlength="2000"
-              placeholder="Write anything needed for the room (e.g. water cans, dish soap, Wi-Fi password, maid timings)..."
-            ></textarea>
+            <textarea id="roomNotepadInput" class="notepad-textarea" rows="4" maxlength="2000"
+              placeholder="Write anything needed for the room (e.g. water cans, dish soap, Wi-Fi password, maid timings)..."></textarea>
             <div class="notepad-footer">
               <span id="notepadMeta" class="muted-text notepad-meta">0 / 2000</span>
               <button type="submit" id="saveNotepadBtn" class="btn btn-secondary btn-sm">
@@ -511,13 +491,7 @@
           <span id="squadCountText" class="muted-text">0 members</span>
         </div>
         <form id="addMemberForm" class="inline-add compact-add">
-          <input
-            id="addMemberInput"
-            type="text"
-            placeholder="Add new roommate..."
-            maxlength="40"
-            required
-          />
+          <input id="addMemberInput" type="text" placeholder="Add new roommate..." maxlength="40" required />
           <button type="submit" class="btn btn-secondary btn-sm">+ Add Person</button>
         </form>
       </div>
@@ -525,6 +499,67 @@
     </section>
   </div>
 
+  <!-- EDIT EXPENSE MODAL -->
+  <div id="editTxModal" class="edit-modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="editTxModalTitle">
+    <section class="card tactical-card edit-modal-card">
+      <div class="card-header-row">
+        <div>
+          <span class="tag-pill tag-amber">EDIT ENTRY</span>
+          <h2 id="editTxModalTitle">Update Expense</h2>
+        </div>
+        <button type="button" id="closeEditTxBtn" class="remove-member-btn" title="Close">&times;</button>
+      </div>
+      <form id="editTxForm" class="stack-form">
+        <div class="two-col">
+          <div class="form-row">
+            <label for="editTxAmount">Amount (<span class="curr-sym">₹</span>)</label>
+            <input id="editTxAmount" type="number" step="0.01" min="0.01" required class="amount-input" />
+          </div>
+          <div class="form-row">
+            <label for="editTxDate">Date</label>
+            <input id="editTxDate" type="date" required />
+          </div>
+        </div>
+        <div class="two-col">
+          <div class="form-row">
+            <label for="editTxTitle">Description</label>
+            <input id="editTxTitle" type="text" required maxlength="120" />
+          </div>
+          <div class="form-row">
+            <label for="editTxPaidBy">Paid By</label>
+            <select id="editTxPaidBy" required></select>
+          </div>
+        </div>
+        <div class="form-row">
+          <label for="editTxCategory">Category</label>
+          <select id="editTxCategory">
+            <option value="Groceries">Groceries</option>
+            <option value="Food">Food</option>
+            <option value="Utilities">Utilities</option>
+            <option value="Rent">Rent</option>
+            <option value="Supplies">Supplies</option>
+            <option value="General">General</option>
+          </select>
+        </div>
+        <div class="split-box">
+          <div class="split-box-head">
+            <div class="split-box-title">
+              <span>Split Among</span>
+              <span id="editSplitSummary" class="muted-text split-summary">All equal</span>
+            </div>
+            <button type="button" id="editSplitSelectAllBtn" class="link-btn">Select All</button>
+          </div>
+          <div id="editSplitMemberChips" class="split-member-chips"></div>
+        </div>
+        <div class="edit-modal-actions">
+          <button type="button" id="cancelEditTxBtn" class="btn btn-ghost btn-sm">Cancel</button>
+          <button type="submit" id="saveEditTxBtn" class="btn btn-primary btn-sm">Save Changes</button>
+        </div>
+      </form>
+    </section>
+  </div>
+
   <script src="/static/app.js" defer></script>
 </body>
+
 </html>

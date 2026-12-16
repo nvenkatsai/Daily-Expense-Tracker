@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import random
 import re
@@ -1528,6 +1529,80 @@ def list_transactions(
                 }
             )
         return result
+
+
+def update_transaction(
+    room_code: str,
+    tx_id: int,
+    paid_by_member_id: int,
+    title: str,
+    amount_cents: int,
+    tx_date: str,
+    category: str = "General",
+    notes: str = "",
+    split_member_ids: list[int] | None = None,
+) -> dict[str, Any]:
+    """Update an existing transaction and recompute its equal splits."""
+    code = room_code.strip().upper()
+    clean_title = title.strip()[:120]
+    if not clean_title:
+        raise ValueError("Transaction title cannot be empty.")
+    if amount_cents <= 0:
+        raise ValueError("Amount must be greater than zero.")
+
+    clean_category = (category or "General").strip()[:40] or "General"
+    clean_date = tx_date.strip()
+    clean_notes = notes.strip()[:300]
+
+    with get_conn() as conn:
+        existing_row = conn.execute(
+            "SELECT id, tx_type FROM transactions WHERE id = ? AND room_code = ?",
+            (tx_id, code),
+        ).fetchone()
+        if not existing_row:
+            raise LookupError("Transaction not found in this room.")
+
+        members_rows = conn.execute(
+            "SELECT id, name, color FROM members WHERE room_code = ? AND is_active = 1 ORDER BY id ASC",
+            (code,),
+        ).fetchall()
+        member_map = {int(r["id"]): dict(r) for r in members_rows}
+        if paid_by_member_id not in member_map:
+            raise ValueError("Payer is not an active member of this room.")
+
+        target_ids = split_member_ids if split_member_ids else list(member_map.keys())
+        dedup_ids = list(dict.fromkeys(int(mid) for mid in target_ids))
+        for mid in dedup_ids:
+            if mid not in member_map:
+                raise ValueError(f"Split member {mid} is not an active member of this room.")
+        validated_splits = split_amount_equally(amount_cents, dedup_ids)
+
+        conn.execute(
+            """
+            UPDATE transactions
+            SET paid_by_member_id = ?, title = ?, category = ?, amount_cents = ?, tx_date = ?, notes = ?
+            WHERE id = ? AND room_code = ?
+            """,
+            (
+                paid_by_member_id,
+                clean_title,
+                clean_category,
+                amount_cents,
+                clean_date,
+                clean_notes,
+                tx_id,
+                code,
+            ),
+        )
+        conn.execute("DELETE FROM transaction_splits WHERE transaction_id = ?", (tx_id,))
+        conn.executemany(
+            "INSERT INTO transaction_splits (transaction_id, member_id, share_cents) VALUES (?, ?, ?)",
+            [(tx_id, mid, share) for mid, share in validated_splits],
+        )
+
+    updated = get_transaction(code, tx_id)
+    assert updated is not None
+    return updated
 
 
 def delete_transaction(room_code: str, tx_id: int) -> dict[str, Any]:

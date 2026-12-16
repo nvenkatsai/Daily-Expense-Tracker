@@ -219,6 +219,7 @@ def build_room_snapshot(
     category: str | None = None,
     is_owner: bool | None = None,
     room: dict[str, Any] | None = None,
+    all_transactions: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Assemble full room state (balances use all transactions; report respects filters)."""
     code = room_code.strip().upper()
@@ -233,7 +234,8 @@ def build_room_snapshot(
     )
 
     members = database.list_members(code)
-    all_transactions = database.list_transactions(code)
+    if all_transactions is None:
+        all_transactions = database.list_transactions(code)
     has_filters = any(
         v is not None and v != "" for v in (date_from, date_to, month, member_id, category)
     )
@@ -284,5 +286,9 @@ def build_room_snapshot(
         "settlements": settlements,
         "daily_report": daily_report,
         "transactions": filtered_transactions,
-        "join_requests": database.list_room_access_requests(code) if room_out["is_owner"] else [],
+        "join_requests": (
+            database.list_room_access_requests(code)
+            if (room_out["is_owner"] and room_out.get("require_approval"))
+            else []
+        ),
     }

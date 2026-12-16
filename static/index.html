@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>SQUADFLAT // Live Daily Flat Expense Tracker</title>
+  <title>Daily Expense Tracker (DET)</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link
@@ -50,8 +50,43 @@
             }),
           };
         } else {
+          const ownerTokens = {};
+          const joinedCodes = new Set();
+          try {
+            const recent = JSON.parse(localStorage.getItem("squadroom_recent") || "[]");
+            if (Array.isArray(recent)) {
+              for (const r of recent) {
+                if (r && r.code) joinedCodes.add(String(r.code).trim().toUpperCase());
+              }
+            }
+          } catch {}
+          for (let i = 0; i < localStorage.length; i++) {
+            const k = localStorage.key(i);
+            if (!k) continue;
+            if (k.startsWith("squadroom_owner_")) {
+              const tok = localStorage.getItem(k);
+              const c = k.slice("squadroom_owner_".length).trim().toUpperCase();
+              if (tok && c) {
+                ownerTokens[c] = tok;
+                joinedCodes.add(c);
+              }
+            } else if (k.startsWith("squadroom_player_")) {
+              const c = k.slice("squadroom_player_".length).trim().toUpperCase();
+              if (c) joinedCodes.add(c);
+            } else if (k.startsWith("squadroom_snap_")) {
+              const c = k.slice("squadroom_snap_".length).trim().toUpperCase();
+              if (c) joinedCodes.add(c);
+            }
+          }
+          const roomHeaders = { "Content-Type": "application/json", "X-Device-Id": devId };
+          if (Object.keys(ownerTokens).length) {
+            roomHeaders["X-Owner-Tokens"] = JSON.stringify(ownerTokens);
+          }
+          if (joinedCodes.size) {
+            roomHeaders["X-Joined-Rooms"] = JSON.stringify(Array.from(joinedCodes));
+          }
           window.__PREFETCH_ROOMS__ = fetch("/api/rooms", {
-            headers: { "Content-Type": "application/json", "X-Device-Id": devId },
+            headers: roomHeaders,
           }).then(async (res) => {
             const data = await res.json().catch(() => ({}));
             if (!res.ok) throw new Error(data.detail || "Failed");
@@ -73,7 +108,7 @@
     <header class="lobby-hero">
       <div class="brand-badge">
         <span class="pulse-dot"></span>
-        <span>LIVE SQUAD EXPENSE LOBBY</span>
+        <span>DAILY EXPENSE TRACKER (DET)</span>
       </div>
       <h1 id="lobbyHeroTitle"><span id="heroFlatPrefix">FLAT </span><span id="heroFlatNumber" class="accent">101</span></h1>
       <p class="subtitle">
@@ -235,7 +270,7 @@
     <!-- Top Tactical HUD -->
     <header class="hud-bar">
       <div class="hud-left">
-        <div class="hud-logo">SQUAD<span class="accent">FLAT</span></div>
+        <div class="hud-logo">DAILY EXPENSE TRACKER <span class="accent">(DET)</span></div>
         <div class="room-title-wrap">
           <h1 id="hudRoomName">Flat</h1>
           <div class="room-code-pill">
@@ -266,11 +301,6 @@
           <span id="wsStatusText">CONNECTING</span>
         </div>
 
-        <label class="identity-picker">
-          <span class="id-label">PLAYING AS</span>
-          <select id="activePlayerSelect"></select>
-        </label>
-
         <button type="button" id="exportCsvBtn" class="btn btn-secondary btn-sm">
           <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
           Export CSV
@@ -282,28 +312,7 @@
       </div>
     </header>
 
-    <!-- Squad Roster Strip (PUBG Lobby Slots) -->
-    <section class="squad-section">
-      <div class="section-bar">
-        <div class="section-title">
-          <span class="tag-pill tag-amber">SQUAD ROSTER</span>
-          <span id="squadCountText" class="muted-text">0 members</span>
-        </div>
-        <form id="addMemberForm" class="inline-add compact-add">
-          <input
-            id="addMemberInput"
-            type="text"
-            placeholder="Add new roommate..."
-            maxlength="40"
-            required
-          />
-          <button type="submit" class="btn btn-secondary btn-sm">+ Add Person</button>
-        </form>
-      </div>
-      <div id="squadRosterGrid" class="squad-grid"></div>
-    </section>
-
-    <!-- Main Two-Column Arena -->
+    <!-- Main Two-Column Arena (Log Daily Spend First) -->
     <main class="arena-grid">
       <!-- Left Column: Drop Expense + Settlements + Live Feed -->
       <aside class="arena-left">
@@ -375,6 +384,32 @@
             </div>
           </div>
           <div id="settlementList" class="settlement-list"></div>
+        </section>
+
+        <!-- Room Notepad -->
+        <section class="card tactical-card">
+          <div class="card-header-row">
+            <div>
+              <span class="tag-pill tag-amber">ROOM NOTEPAD</span>
+              <h2>Needed for Room</h2>
+            </div>
+            <span id="notepadStatus" class="muted-text notepad-status">Saved</span>
+          </div>
+          <form id="roomNotepadForm" class="stack-form">
+            <textarea
+              id="roomNotepadInput"
+              class="notepad-textarea"
+              rows="4"
+              maxlength="2000"
+              placeholder="Write anything needed for the room (e.g. water cans, dish soap, Wi-Fi password, maid timings)..."
+            ></textarea>
+            <div class="notepad-footer">
+              <span id="notepadMeta" class="muted-text notepad-meta">0 / 2000</span>
+              <button type="submit" id="saveNotepadBtn" class="btn btn-secondary btn-sm">
+                Save Note
+              </button>
+            </div>
+          </form>
         </section>
 
         <!-- Admin Approvals & Roommate Access (Owner Only) -->
@@ -467,6 +502,27 @@
         </section>
       </section>
     </main>
+
+    <!-- Squad Roster Strip -->
+    <section class="squad-section">
+      <div class="section-bar">
+        <div class="section-title">
+          <span class="tag-pill tag-amber">SQUAD ROSTER</span>
+          <span id="squadCountText" class="muted-text">0 members</span>
+        </div>
+        <form id="addMemberForm" class="inline-add compact-add">
+          <input
+            id="addMemberInput"
+            type="text"
+            placeholder="Add new roommate..."
+            maxlength="40"
+            required
+          />
+          <button type="submit" class="btn btn-secondary btn-sm">+ Add Person</button>
+        </form>
+      </div>
+      <div id="squadRosterGrid" class="squad-grid"></div>
+    </section>
   </div>
 
   <script src="/static/app.js" defer></script>

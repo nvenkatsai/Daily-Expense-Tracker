@@ -829,7 +829,8 @@ input:focus, select:focus {
 
 /* Squad Roster */
 .squad-section {
-  margin-bottom: 22px;
+  margin-top: 22px;
+  margin-bottom: 12px;
 }
 
 .section-bar {
@@ -1705,6 +1706,49 @@ input:focus, select:focus {
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+.notepad-textarea {
+  width: 100%;
+  min-height: 92px;
+  resize: vertical;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: rgba(9, 13, 22, 0.72);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 0.88rem;
+  line-height: 1.45;
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
+}
+
+.notepad-textarea:focus {
+  outline: none;
+  border-color: rgba(245, 166, 35, 0.65);
+  box-shadow: 0 0 0 3px rgba(245, 166, 35, 0.14);
+}
+
+.notepad-textarea::placeholder {
+  color: var(--text-muted);
+}
+
+.notepad-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.notepad-meta,
+.notepad-status {
+  font-size: 0.74rem;
+}
+
+.notepad-status.is-dirty {
+  color: var(--amber);
+  font-weight: 600;
 }
 
 .request-row {

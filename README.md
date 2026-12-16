@@ -1,6 +1,6 @@
-# SQUADROOM — Live Daily Room Expense Tracker
+# Daily Expense Tracker (DET)
 
-A real-time, PUBG-custom-room-inspired daily expense sharing app built with **FastAPI + WebSockets** and **MySQL / SQLite** persistence.
+A real-time daily expense sharing app built with **FastAPI + WebSockets** and **MySQL / SQLite** persistence.
 
 ## Project Structure
 
@@ -49,10 +49,16 @@ If no MySQL variables are set, the app stores all data automatically in `data/sq
 ## Run Locally
 
 ```powershell
-python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+python app/main.py
 ```
 
-Then open `http://localhost:8000` (use `--host 0.0.0.0` if sharing with roommates on the same Wi-Fi via `http://<your-ip>:8000`, and always open `http://localhost:8000` in your browser rather than `0.0.0.0`).
+Or run Uvicorn directly (use `--port 8001` if port `8000` is already in use on your machine):
+
+```powershell
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8001
+```
+
+Then open the printed URL (e.g. `http://127.0.0.1:8000` or `http://127.0.0.1:8001`). Set `HOST=0.0.0.0` (or `--host 0.0.0.0`) if sharing with roommates on the same Wi-Fi via `http://<your-ip>:<port>`, and always open `http://localhost:<port>` in your browser rather than `0.0.0.0`.
 
 ## Run Tests
 

@@ -161,6 +161,25 @@ def _to_mysql_placeholders(sql: str) -> str:
     return "".join(parts)
 
 
+def _is_mysql_disconnect_error(exc: Exception) -> bool:
+    """Return True if an exception indicates a dropped MySQL socket."""
+    args = getattr(exc, "args", ())
+    if args and isinstance(args[0], int) and args[0] in (2006, 2013, 2055):
+        return True
+    msg = str(exc).lower()
+    return any(
+        needle in msg
+        for needle in (
+            "gone away",
+            "lost connection",
+            "broken pipe",
+            "connection reset",
+            "not connected",
+            "already closed",
+        )
+    )
+
+
 class _DBSession:
     """Uniform query interface over SQLite and PyMySQL connections."""
 
@@ -168,6 +187,7 @@ class _DBSession:
         self.conn = conn
         self.engine = engine
         self.has_writes = False
+        self._query_count = 0
 
     @staticmethod
     def _is_write_sql(sql: str) -> bool:
@@ -179,21 +199,48 @@ class _DBSession:
         )
 
     def execute(self, sql: str, params: tuple[Any, ...] | list[Any] = ()) -> Any:
-        if self._is_write_sql(sql):
-            self.has_writes = True
+        is_write = self._is_write_sql(sql)
         if self.engine == "mysql":
-            cur = self.conn.cursor()
-            cur.execute(_to_mysql_placeholders(sql), tuple(params))
+            translated = _to_mysql_placeholders(sql)
+            try:
+                cur = self.conn.cursor()
+                cur.execute(translated, tuple(params))
+            except Exception as exc:
+                if self._query_count == 0 and _is_mysql_disconnect_error(exc):
+                    self.conn.ping(reconnect=True)
+                    cur = self.conn.cursor()
+                    cur.execute(translated, tuple(params))
+                else:
+                    raise
+            self._query_count += 1
+            if is_write:
+                self.has_writes = True
             return cur
+        self._query_count += 1
+        if is_write:
+            self.has_writes = True
         return self.conn.execute(sql, tuple(params))
 
     def executemany(self, sql: str, seq: list[tuple[Any, ...]]) -> Any:
+        if self.engine == "mysql":
+            translated = _to_mysql_placeholders(sql)
+            try:
+                cur = self.conn.cursor()
+                cur.executemany(translated, seq)
+            except Exception as exc:
+                if self._query_count == 0 and _is_mysql_disconnect_error(exc):
+                    self.conn.ping(reconnect=True)
+                    cur = self.conn.cursor()
+                    cur.executemany(translated, seq)
+                else:
+                    raise
+            self._query_count += 1
+            if seq:
+                self.has_writes = True
+            return cur
+        self._query_count += 1
         if seq:
             self.has_writes = True
-        if self.engine == "mysql":
-            cur = self.conn.cursor()
-            cur.executemany(_to_mysql_placeholders(sql), seq)
-            return cur
         return self.conn.executemany(sql, seq)
 
 
@@ -262,7 +309,7 @@ _request_mysql_scope: ContextVar[dict[str, Any] | None] = ContextVar(
 _mysql_pool_lock = threading.Lock()
 _mysql_pool: dict[tuple[Any, ...], deque[tuple[Any, float]]] = {}
 _MYSQL_POOL_MAX_PER_KEY = 8
-_MYSQL_PING_IDLE_SECONDS = 45.0
+_MYSQL_PING_IDLE_SECONDS = 10.0
 
 
 def is_missing_schema_error(exc: Exception) -> bool:
@@ -395,16 +442,23 @@ def get_conn() -> Iterator[_DBSession]:
                 yield session
                 if session.has_writes:
                     conn.commit()
-            except Exception:
-                try:
-                    if session.has_writes:
-                        conn.rollback()
-                except Exception:
+            except Exception as exc:
+                if not getattr(conn, "open", False) or _is_mysql_disconnect_error(exc):
                     scope["conn"] = None
                     try:
                         conn.close()
                     except Exception:
                         pass
+                else:
+                    try:
+                        if session.has_writes:
+                            conn.rollback()
+                    except Exception:
+                        scope["conn"] = None
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
                 raise
             return
 

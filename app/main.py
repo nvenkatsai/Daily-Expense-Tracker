@@ -206,6 +206,15 @@ def _db_target_label() -> str:
     return f"sqlite:{database.get_db_path()}"
 
 
+@app.exception_handler(Exception)
+async def api_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    """Return structured JSON errors for /api/* instead of opaque plain-text 500s."""
+    return JSONResponse(
+        status_code=500,
+        content={"detail": f"Server error ({_db_target_label()}): {exc}"},
+    )
+
+
 if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
@@ -365,7 +374,8 @@ async def request_join_endpoint(code: str, req: JoinRequestBody) -> dict[str, An
     """Submit a 1st-time join approval request for admin review."""
     try:
         join_req = await asyncio.to_thread(
-            database.request_room_access, code, req.device_id, req.name
+            _run_with_schema_retry,
+            lambda: database.request_room_access(code, req.device_id, req.name),
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -398,7 +408,7 @@ async def approve_join_endpoint(
         return updated, snap
 
     try:
-        updated, snap = await asyncio.to_thread(_work)
+        updated, snap = await asyncio.to_thread(_run_with_schema_retry, _work)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -426,7 +436,7 @@ async def reject_join_endpoint(
         return updated, snap
 
     try:
-        updated, snap = await asyncio.to_thread(_work)
+        updated, snap = await asyncio.to_thread(_run_with_schema_retry, _work)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -444,7 +454,9 @@ async def reject_join_endpoint(
 def verify_owner_endpoint(code: str, request: Request) -> dict[str, Any]:
     """Verify whether the provided X-Owner-Token belongs to the room creator."""
     try:
-        is_owner = database.is_room_owner(code, request.headers.get("X-Owner-Token"))
+        is_owner = _run_with_schema_retry(
+            lambda: database.is_room_owner(code, request.headers.get("X-Owner-Token"))
+        )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     return {"is_owner": is_owner}
@@ -464,7 +476,7 @@ async def add_member_endpoint(
         return member, snap
 
     try:
-        member, snap = await asyncio.to_thread(_work)
+        member, snap = await asyncio.to_thread(_run_with_schema_retry, _work)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
@@ -497,7 +509,7 @@ async def remove_member_endpoint(
         return removed, snap
 
     try:
-        removed, snap = await asyncio.to_thread(_work)
+        removed, snap = await asyncio.to_thread(_run_with_schema_retry, _work)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
@@ -566,7 +578,7 @@ async def add_transaction_endpoint(
         return tx, snap, None
 
     try:
-        tx, snap, denied = await asyncio.to_thread(_work)
+        tx, snap, denied = await asyncio.to_thread(_run_with_schema_retry, _work)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
@@ -600,7 +612,7 @@ async def delete_transaction_endpoint(
         return deleted, snap
 
     try:
-        deleted, snap = await asyncio.to_thread(_work)
+        deleted, snap = await asyncio.to_thread(_run_with_schema_retry, _work)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from typing import Any
 
@@ -174,6 +175,40 @@ def build_daily_report(
     return daily_groups
 
 
+def _filter_transactions(
+    transactions: list[dict[str, Any]],
+    date_from: str | None = None,
+    date_to: str | None = None,
+    month: str | None = None,
+    member_id: int | None = None,
+    category: str | None = None,
+) -> list[dict[str, Any]]:
+    """Filter an already-fetched room transaction list in memory."""
+    month_prefix: str | None = None
+    if month and re.fullmatch(r"\d{4}-\d{2}", month.strip()):
+        month_prefix = f"{month.strip()}-"
+    cat_lower = category.lower() if (category and category.lower() != "all") else None
+
+    result: list[dict[str, Any]] = []
+    for tx in transactions:
+        tx_date = tx["tx_date"]
+        if month_prefix and not tx_date.startswith(month_prefix):
+            continue
+        if date_from and tx_date < date_from:
+            continue
+        if date_to and tx_date > date_to:
+            continue
+        if cat_lower and str(tx.get("category", "")).lower() != cat_lower:
+            continue
+        if member_id is not None:
+            if int(tx["paid_by_member_id"]) != member_id and not any(
+                int(sp["member_id"]) == member_id for sp in tx.get("splits", [])
+            ):
+                continue
+        result.append(tx)
+    return result
+
+
 def build_room_snapshot(
     room_code: str,
     online_members: list[str] | None = None,
@@ -183,10 +218,12 @@ def build_room_snapshot(
     member_id: int | None = None,
     category: str | None = None,
     is_owner: bool | None = None,
+    room: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble full room state (balances use all transactions; report respects filters)."""
     code = room_code.strip().upper()
-    room = database.get_room_row(code)
+    if room is None:
+        room = database.get_room_row(code)
     if not room:
         raise LookupError(f"Room '{code}' not found.")
 
@@ -197,16 +234,19 @@ def build_room_snapshot(
 
     members = database.list_members(code)
     all_transactions = database.list_transactions(code)
+    has_filters = any(
+        v is not None and v != "" for v in (date_from, date_to, month, member_id, category)
+    )
     filtered_transactions = (
-        database.list_transactions(
-            code,
+        _filter_transactions(
+            all_transactions,
             date_from=date_from,
             date_to=date_to,
             month=month,
             member_id=member_id,
             category=category,
         )
-        if any(v is not None and v != "" for v in (date_from, date_to, month, member_id, category))
+        if has_filters
         else all_transactions
     )
 
@@ -226,6 +266,10 @@ def build_room_snapshot(
     return {
         "room": room_out,
         "members": members,
+        "ws_supported": not bool(
+            database.os.environ.get("VERCEL")
+            or database.os.environ.get("AWS_LAMBDA_FUNCTION_NAME")
+        ),
         "online_members": sorted(set(online_members or []), key=str.lower),
         "summary": {
             "total_expense_cents": total_expense_cents,
@@ -240,4 +284,5 @@ def build_room_snapshot(
         "settlements": settlements,
         "daily_report": daily_report,
         "transactions": filtered_transactions,
+        "join_requests": database.list_room_access_requests(code) if room_out["is_owner"] else [],
     }

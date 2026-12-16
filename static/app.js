@@ -10,6 +10,9 @@
     lobbyMembers: ["Person A", "Person B", "Person C"],
     roomCode: null,
     snapshot: null,
+    allTransactions: [],
+    pendingMutations: 0,
+    recentLocalEvents: new Map(),
     activePlayer: "",
     ownerToken: "",
     isOwner: false,
@@ -129,17 +132,70 @@
     }
   }
 
-  function saveRecentRoom(room) {
+  function saveRecentRoom(room, refreshList = false) {
     const list = getRecentRooms().filter((r) => r.code !== room.code);
     list.unshift({ code: room.code, name: room.name, currency: room.currency });
     localStorage.setItem("squadroom_recent", JSON.stringify(list.slice(0, 6)));
-    renderRecentRooms();
+    if (refreshList) renderRecentRooms();
+  }
+
+  function getCachedSnapshot(code) {
+    try {
+      const raw = localStorage.getItem(`squadroom_snap_${code}`);
+      return raw ? JSON.parse(raw) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function saveCachedSnapshot(code, snap) {
+    if (!code || !snap || !snap.room) return;
+    try {
+      const safeSnap = { ...snap };
+      delete safeSnap.owner_token;
+      localStorage.setItem(`squadroom_snap_${code}`, JSON.stringify(safeSnap));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+
+  function clearCachedSnapshot(code) {
+    if (!code) return;
+    try {
+      localStorage.removeItem(`squadroom_snap_${code}`);
+    } catch {
+      // Ignore
+    }
   }
 
   async function renderRecentRooms() {
     const container = $("recentRoomsList");
+    const cached = getRecentRooms();
+    if (cached.length && !container.querySelector(".recent-item")) {
+      container.innerHTML = cached
+        .map(
+          (r) => `
+          <div class="recent-item" data-room-code="${escapeHtml(r.code)}">
+            <span><strong>${escapeHtml(r.name)}</strong></span>
+            <span class="recent-code">#${escapeHtml(r.code)}</span>
+          </div>`
+        )
+        .join("");
+      container.querySelectorAll(".recent-item").forEach((el) => {
+        el.addEventListener("click", () => {
+          enterRoom(el.dataset.roomCode);
+        });
+      });
+    }
     try {
-      const data = await apiRequest("/api/rooms");
+      let data;
+      if (window.__PREFETCH_ROOMS__) {
+        const p = window.__PREFETCH_ROOMS__;
+        window.__PREFETCH_ROOMS__ = null;
+        data = await p;
+      } else {
+        data = await apiRequest("/api/rooms");
+      }
       const list = data.rooms || [];
       if (!list.length) {
         container.innerHTML = `<p class="muted-text">No flats stored in database yet.</p>`;
@@ -227,12 +283,28 @@
     renderLobbyMembers();
   }
 
+  function getDeviceId() {
+    let id = localStorage.getItem("squadroom_device_id");
+    if (!id) {
+      id =
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID()
+          : `dev-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      localStorage.setItem("squadroom_device_id", id);
+    }
+    return id;
+  }
+
+  let approvalPollTimer = null;
+  let gateRoomCode = null;
+
   // API helper
   async function apiRequest(url, options = {}) {
     const ownerHeaders = state.ownerToken ? { "X-Owner-Token": state.ownerToken } : {};
     const res = await fetch(url, {
       headers: {
         "Content-Type": "application/json",
+        "X-Device-Id": getDeviceId(),
         ...ownerHeaders,
         ...(options.headers || {}),
       },
@@ -240,9 +312,71 @@
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      throw new Error(data.detail || `Request failed (${res.status})`);
+      const err = new Error(data.detail || `Request failed (${res.status})`);
+      err.status = res.status;
+      err.data = data;
+      throw err;
     }
     return data;
+  }
+
+  function stopApprovalPolling() {
+    if (approvalPollTimer) {
+      clearInterval(approvalPollTimer);
+      approvalPollTimer = null;
+    }
+  }
+
+  function showApprovalGate(code, roomName, accessStatus) {
+    document.documentElement.classList.remove("boot-to-room");
+    gateRoomCode = code;
+    $("lobbyView").classList.add("hidden");
+    $("roomView").classList.add("hidden");
+    $("approvalGateView").classList.remove("hidden");
+
+    $("gateRoomName").textContent = formatFlatTitle(roomName || code);
+    $("gateRoomCode").textContent = `#${code}`;
+
+    const banner = $("gatePendingBanner");
+    const bannerText = $("gatePendingText");
+    const reqBtn = $("requestApprovalBtn");
+    if (accessStatus === "pending") {
+      banner.classList.remove("hidden", "is-rejected");
+      bannerText.textContent = "Waiting for Flat Admin approval... checking automatically.";
+      reqBtn.textContent = "RESEND REQUEST";
+      startApprovalPolling(code);
+    } else if (accessStatus === "rejected") {
+      stopApprovalPolling();
+      banner.classList.remove("hidden");
+      banner.classList.add("is-rejected");
+      bannerText.textContent = "Access was rejected or revoked by the Flat Admin. You can request again.";
+      reqBtn.textContent = "REQUEST ADMIN APPROVAL";
+    } else {
+      stopApprovalPolling();
+      banner.classList.add("hidden");
+      banner.classList.remove("is-rejected");
+      reqBtn.textContent = "REQUEST ADMIN APPROVAL";
+    }
+  }
+
+  function startApprovalPolling(code) {
+    stopApprovalPolling();
+    approvalPollTimer = setInterval(async () => {
+      if (!gateRoomCode || gateRoomCode !== code) {
+        stopApprovalPolling();
+        return;
+      }
+      try {
+        await apiRequest(`/api/rooms/${encodeURIComponent(code)}`);
+        stopApprovalPolling();
+        gateRoomCode = null;
+        await enterRoom(code);
+      } catch (err) {
+        if (err.status === 403 && err.data?.access_status === "rejected") {
+          showApprovalGate(code, err.data?.room_name, "rejected");
+        }
+      }
+    }, 3000);
   }
 
   function hasActiveFilters() {
@@ -266,56 +400,410 @@
     return qs ? `?${qs}` : "";
   }
 
+  function toCents(amount) {
+    return Math.round((Number(amount) || 0) * 100);
+  }
+
+  function splitAmountEquallyCents(totalCents, memberIds) {
+    if (!memberIds.length) return [];
+    const base = Math.floor(totalCents / memberIds.length);
+    const rem = totalCents % memberIds.length;
+    return memberIds.map((mid, idx) => ({
+      member_id: mid,
+      share_cents: base + (idx < rem ? 1 : 0),
+    }));
+  }
+
+  function filterTransactionsLocal(allTxs, filters) {
+    const monthStr = (filters.month || "").trim();
+    const monthPrefix = /^\d{4}-\d{2}$/.test(monthStr) ? `${monthStr}-` : "";
+    const dateFrom = filters.date_from || "";
+    const dateTo = filters.date_to || "";
+    const catLower = filters.category && filters.category.toLowerCase() !== "all"
+      ? filters.category.toLowerCase()
+      : "";
+    const memberId = filters.member_id ? Number(filters.member_id) : null;
+
+    return allTxs.filter((tx) => {
+      const txDate = tx.tx_date || "";
+      if (monthPrefix && !txDate.startsWith(monthPrefix)) return false;
+      if (dateFrom && txDate < dateFrom) return false;
+      if (dateTo && txDate > dateTo) return false;
+      if (catLower && String(tx.category || "").toLowerCase() !== catLower) return false;
+      if (memberId !== null) {
+        const isPayer = Number(tx.paid_by_member_id) === memberId;
+        const inSplits = (tx.splits || []).some((sp) => Number(sp.member_id) === memberId);
+        if (!isPayer && !inSplits) return false;
+      }
+      return true;
+    });
+  }
+
+  function computeBalancesLocal(members, allTxs) {
+    const stats = new Map();
+    members.forEach((m) => {
+      stats.set(Number(m.id), {
+        expense_paid_cents: 0,
+        expense_share_cents: 0,
+        total_paid_cents: 0,
+        total_share_cents: 0,
+      });
+    });
+
+    allTxs.forEach((tx) => {
+      const payerId = Number(tx.paid_by_member_id);
+      const amt = Number(tx.amount_cents) || 0;
+      const isExpense = (tx.tx_type || "expense") === "expense";
+      const payerStats = stats.get(payerId);
+      if (payerStats) {
+        payerStats.total_paid_cents += amt;
+        if (isExpense) payerStats.expense_paid_cents += amt;
+      }
+      (tx.splits || []).forEach((sp) => {
+        const st = stats.get(Number(sp.member_id));
+        const share = Number(sp.share_cents) || 0;
+        if (st) {
+          st.total_share_cents += share;
+          if (isExpense) st.expense_share_cents += share;
+        }
+      });
+    });
+
+    return members.map((m) => {
+      const mid = Number(m.id);
+      const st = stats.get(mid);
+      const netCents = st.total_paid_cents - st.total_share_cents;
+      return {
+        member_id: mid,
+        name: m.name,
+        color: m.color,
+        expense_paid_cents: st.expense_paid_cents,
+        expense_paid: Math.round(st.expense_paid_cents) / 100,
+        expense_share_cents: st.expense_share_cents,
+        expense_share: Math.round(st.expense_share_cents) / 100,
+        net_cents: netCents,
+        net_amount: Math.round(netCents) / 100,
+      };
+    });
+  }
+
+  function computeSettlementsLocal(balances) {
+    const creditors = balances
+      .filter((b) => b.net_cents > 0)
+      .map((b) => ({ member_id: b.member_id, name: b.name, color: b.color, remaining: b.net_cents }))
+      .sort((a, b) => (b.remaining - a.remaining) || (a.member_id - b.member_id));
+    const debtors = balances
+      .filter((b) => b.net_cents < 0)
+      .map((b) => ({ member_id: b.member_id, name: b.name, color: b.color, remaining: -b.net_cents }))
+      .sort((a, b) => (b.remaining - a.remaining) || (a.member_id - b.member_id));
+
+    const transfers = [];
+    let ci = 0;
+    let di = 0;
+    while (ci < creditors.length && di < debtors.length) {
+      const cred = creditors[ci];
+      const debt = debtors[di];
+      const amt = Math.min(cred.remaining, debt.remaining);
+      if (amt > 0) {
+        transfers.push({
+          from_member_id: debt.member_id,
+          from_name: debt.name,
+          from_color: debt.color,
+          to_member_id: cred.member_id,
+          to_name: cred.name,
+          to_color: cred.color,
+          amount_cents: amt,
+          amount: amt / 100,
+        });
+        cred.remaining -= amt;
+        debt.remaining -= amt;
+      }
+      if (cred.remaining === 0) ci += 1;
+      if (debt.remaining === 0) di += 1;
+    }
+    return transfers;
+  }
+
+  function buildDailyReportLocal(members, filteredTxs) {
+    const memberMap = new Map(members.map((m) => [Number(m.id), m]));
+    const grouped = new Map();
+    const sortedTxs = [...filteredTxs].sort((a, b) => {
+      if (a.tx_date !== b.tx_date) return a.tx_date < b.tx_date ? 1 : -1;
+      return (Number(b.id) || 0) - (Number(a.id) || 0);
+    });
+    sortedTxs.forEach((tx) => {
+      if (!grouped.has(tx.tx_date)) grouped.set(tx.tx_date, []);
+      grouped.get(tx.tx_date).push(tx);
+    });
+
+    const dates = [...grouped.keys()].sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
+    return dates.map((txDate) => {
+      const dayTxs = grouped.get(txDate);
+      let expenseTotalCents = 0;
+      let settlementTotalCents = 0;
+      const byPayer = new Map();
+
+      dayTxs.forEach((t) => {
+        const amt = Number(t.amount_cents) || 0;
+        if ((t.tx_type || "expense") === "expense") {
+          expenseTotalCents += amt;
+          const pid = Number(t.paid_by_member_id);
+          byPayer.set(pid, (byPayer.get(pid) || 0) + amt);
+        } else {
+          settlementTotalCents += amt;
+        }
+      });
+
+      const memberBreakdown = [...byPayer.entries()]
+        .sort((a, b) => b[1] - a[1])
+        .filter(([mid]) => memberMap.has(mid))
+        .map(([mid, cents]) => {
+          const m = memberMap.get(mid);
+          return {
+            member_id: mid,
+            name: m.name,
+            color: m.color,
+            paid_cents: cents,
+            paid_amount: cents / 100,
+          };
+        });
+
+      return {
+        date: txDate,
+        expense_total_cents: expenseTotalCents,
+        expense_total: expenseTotalCents / 100,
+        settlement_total_cents: settlementTotalCents,
+        settlement_total: settlementTotalCents / 100,
+        tx_count: dayTxs.length,
+        member_breakdown: memberBreakdown,
+        transactions: dayTxs,
+      };
+    });
+  }
+
+  function rebuildLocalSnapshot(baseSnap, members, allTxs, filters, joinRequests) {
+    const filteredTxs = hasActiveFilters()
+      ? filterTransactionsLocal(allTxs, filters)
+      : allTxs;
+    const balances = computeBalancesLocal(members, allTxs);
+    const settlements = computeSettlementsLocal(balances);
+    const dailyReport = buildDailyReportLocal(members, filteredTxs);
+
+    let totalExpenseCents = 0;
+    allTxs.forEach((t) => {
+      if ((t.tx_type || "expense") === "expense") totalExpenseCents += Number(t.amount_cents) || 0;
+    });
+    let filteredExpenseCents = 0;
+    filteredTxs.forEach((t) => {
+      if ((t.tx_type || "expense") === "expense") filteredExpenseCents += Number(t.amount_cents) || 0;
+    });
+
+    return {
+      ...baseSnap,
+      members,
+      balances,
+      settlements,
+      daily_report: dailyReport,
+      transactions: filteredTxs,
+      join_requests: joinRequests !== undefined ? joinRequests : (baseSnap.join_requests || []),
+      summary: {
+        total_expense_cents: totalExpenseCents,
+        total_expense: totalExpenseCents / 100,
+        filtered_expense_cents: filteredExpenseCents,
+        filtered_expense: filteredExpenseCents / 100,
+        transaction_count: allTxs.length,
+        filtered_count: filteredTxs.length,
+        member_count: members.length,
+      },
+    };
+  }
+
+  function applyLocalFiltersNow() {
+    if (!state.snapshot) return false;
+    const nextSnap = rebuildLocalSnapshot(
+      state.snapshot,
+      state.snapshot.members || [],
+      state.allTransactions,
+      state.filters
+    );
+    applySnapshot(nextSnap, { keepAllTransactions: true });
+    return true;
+  }
+
+  async function runOptimisticMutation(buildNextState, requestFn, successToast = "") {
+    if (!state.snapshot) return;
+    const prevAllTxs = state.allTransactions;
+    const prevSnap = state.snapshot;
+
+    const { nextAllTxs, nextSnap } = buildNextState(prevSnap, prevAllTxs);
+    state.allTransactions = nextAllTxs;
+    applySnapshot(nextSnap, { keepAllTransactions: true, skipDiskCache: true });
+    if (successToast) showToast(successToast, "success");
+
+    state.pendingMutations += 1;
+    try {
+      const res = await requestFn();
+      state.pendingMutations = Math.max(0, state.pendingMutations - 1);
+      if (state.pendingMutations === 0 && res && res.snapshot) {
+        applyServerSnapshotWithFilters(res.snapshot);
+      }
+      return res;
+    } catch (err) {
+      state.pendingMutations = Math.max(0, state.pendingMutations - 1);
+      if (state.pendingMutations === 0) {
+        state.allTransactions = prevAllTxs;
+        applySnapshot(prevSnap, { keepAllTransactions: true });
+      }
+      throw err;
+    }
+  }
+
+  function applyServerSnapshotWithFilters(serverSnap, opts = {}) {
+    state.allTransactions = serverSnap.transactions || [];
+    if (hasActiveFilters()) {
+      const filteredSnap = rebuildLocalSnapshot(
+        serverSnap,
+        serverSnap.members || [],
+        state.allTransactions,
+        state.filters,
+        serverSnap.join_requests
+      );
+      applySnapshot(filteredSnap, { ...opts, keepAllTransactions: true });
+    } else {
+      applySnapshot(serverSnap, opts);
+    }
+  }
+
   async function refreshRoomSnapshot() {
     if (!state.roomCode) return;
-    const snap = await apiRequest(`/api/rooms/${encodeURIComponent(state.roomCode)}${buildFilterQuery()}`);
-    applySnapshot(snap);
+    const snap = await apiRequest(`/api/rooms/${encodeURIComponent(state.roomCode)}`);
+    if (state.pendingMutations === 0) {
+      applyServerSnapshotWithFilters(snap);
+    }
   }
 
   // Enter / Leave Room
-  async function enterRoom(rawCode) {
+  function activateRoomView(snap) {
+    stopApprovalPolling();
+    gateRoomCode = null;
+
+    state.roomCode = snap.room.code;
+    state.isOwner = Boolean(snap.room.is_owner);
+    state.filters = { month: "", date_from: "", date_to: "", member_id: "", category: "" };
+    if ($("filterMonth")) $("filterMonth").value = "";
+    $("filterFrom").value = "";
+    $("filterTo").value = "";
+    $("filterMember").value = "";
+    $("filterCategory").value = "";
+
+    localStorage.setItem("squadroom_last_room", state.roomCode);
+
+    const savedIdentity = localStorage.getItem(`squadroom_player_${state.roomCode}`) || "";
+    const memberNames = snap.members.map((m) => m.name);
+    if (savedIdentity && memberNames.includes(savedIdentity)) {
+      state.activePlayer = savedIdentity;
+    } else {
+      state.activePlayer = memberNames[0] || "";
+    }
+
+    saveRecentRoom(snap.room);
+    const url = new URL(window.location.href);
+    url.searchParams.set("room", state.roomCode);
+    window.history.replaceState({}, "", url.toString());
+
+    document.documentElement.classList.remove("boot-to-room");
+    $("lobbyView").classList.add("hidden");
+    $("approvalGateView").classList.add("hidden");
+    $("roomView").classList.remove("hidden");
+    $("txDate").value = todayIso();
+    $("todayLabel").textContent = `Today: ${todayIso()}`;
+
+    applySnapshot(snap);
+  }
+
+  function startRealtimeSync(snap) {
+    const isVercelHost = window.location.hostname.endsWith(".vercel.app");
+    if (snap?.ws_supported === false || (snap?.ws_supported === undefined && isVercelHost)) {
+      if (state.wsReconnectTimer) {
+        clearTimeout(state.wsReconnectTimer);
+        state.wsReconnectTimer = null;
+      }
+      if (state.ws) {
+        state.ws.onclose = null;
+        state.ws.close();
+        state.ws = null;
+      }
+      startPollingFallback();
+      return;
+    }
+    connectWebSocket();
+  }
+
+  async function enterRoom(rawCode, prefetchedSnap = null) {
     const code = String(rawCode || "").trim().toUpperCase();
     if (!code) return;
 
+    state.ownerToken = localStorage.getItem(`squadroom_owner_${code}`) || "";
+    const cachedSnap = !prefetchedSnap ? getCachedSnapshot(code) : null;
+    if (cachedSnap) {
+      activateRoomView(cachedSnap);
+      startRealtimeSync(cachedSnap);
+    }
+
     try {
-      state.ownerToken = localStorage.getItem(`squadroom_owner_${code}`) || "";
-      const snap = await apiRequest(`/api/rooms/${encodeURIComponent(code)}`);
-      state.roomCode = snap.room.code;
-      state.isOwner = Boolean(snap.room.is_owner);
-      state.filters = { month: "", date_from: "", date_to: "", member_id: "", category: "" };
-      if ($("filterMonth")) $("filterMonth").value = "";
-      $("filterFrom").value = "";
-      $("filterTo").value = "";
-      $("filterMember").value = "";
-      $("filterCategory").value = "";
-
-      // Restore saved player identity for this room if present
-      const savedIdentity = localStorage.getItem(`squadroom_player_${state.roomCode}`) || "";
-      const memberNames = snap.members.map((m) => m.name);
-      if (savedIdentity && memberNames.includes(savedIdentity)) {
-        state.activePlayer = savedIdentity;
-      } else {
-        state.activePlayer = memberNames[0] || "";
+      let snap = prefetchedSnap;
+      if (!snap) {
+        if (window.__PREFETCH_ROOM__ && window.__PREFETCH_ROOM__.code === code) {
+          const p = window.__PREFETCH_ROOM__.promise;
+          window.__PREFETCH_ROOM__ = null;
+          snap = await p;
+        } else {
+          snap = await apiRequest(`/api/rooms/${encodeURIComponent(code)}`);
+        }
       }
-
-      saveRecentRoom(snap.room);
-      const url = new URL(window.location.href);
-      url.searchParams.set("room", state.roomCode);
-      window.history.replaceState({}, "", url.toString());
-
-      $("lobbyView").classList.add("hidden");
-      $("roomView").classList.remove("hidden");
-      $("txDate").value = todayIso();
-      $("todayLabel").textContent = `Today: ${todayIso()}`;
-
-      applySnapshot(snap);
-      connectWebSocket();
+      if (!cachedSnap) {
+        activateRoomView(snap);
+        startRealtimeSync(snap);
+      } else if (state.roomCode === code && state.pendingMutations === 0) {
+        applyServerSnapshotWithFilters(snap);
+        if (snap.ws_supported === false) {
+          startRealtimeSync(snap);
+        }
+      }
     } catch (err) {
+      document.documentElement.classList.remove("boot-to-room");
+      clearCachedSnapshot(code);
+      if (err.status === 403 && err.data?.access_status) {
+        if (cachedSnap && state.roomCode === code) {
+          state.roomCode = null;
+          if (state.ws) {
+            state.ws.onclose = null;
+            state.ws.close();
+            state.ws = null;
+          }
+        }
+        showApprovalGate(code, err.data.room_name || code, err.data.access_status);
+        return;
+      }
+      if (err.status === 404 && localStorage.getItem("squadroom_last_room") === code) {
+        localStorage.removeItem("squadroom_last_room");
+        if (cachedSnap && state.roomCode === code) {
+          leaveRoom();
+        }
+      }
+      if (!cachedSnap && !state.roomCode) {
+        $("lobbyView").classList.remove("hidden");
+        renderRecentRooms();
+      }
       showToast(err.message || "Could not join flat.", "error");
     }
   }
 
   function leaveRoom() {
+    document.documentElement.classList.remove("boot-to-room");
+    stopApprovalPolling();
+    gateRoomCode = null;
+    localStorage.removeItem("squadroom_last_room");
     if (state.wsReconnectTimer) {
       clearTimeout(state.wsReconnectTimer);
       state.wsReconnectTimer = null;
@@ -332,6 +820,8 @@
     }
     state.roomCode = null;
     state.snapshot = null;
+    state.allTransactions = [];
+    state.pendingMutations = 0;
     state.ownerToken = "";
     state.isOwner = false;
     const url = new URL(window.location.href);
@@ -339,6 +829,7 @@
     window.history.replaceState({}, "", url.toString());
 
     $("roomView").classList.add("hidden");
+    $("approvalGateView").classList.add("hidden");
     $("lobbyView").classList.remove("hidden");
     document.title = "SQUADFLAT // Live Daily Flat Expense Tracker";
     syncHeroFlatPreview();
@@ -356,27 +847,28 @@
     if (state.pollTimer || !state.roomCode) return;
     setWsPill("live", "AUTO SYNC");
     state.pollTimer = setInterval(async () => {
-      if (!state.roomCode) return;
+      if (!state.roomCode || document.hidden || state.pendingMutations > 0) return;
       try {
         await refreshRoomSnapshot();
       } catch {
         // Ignore transient poll error
       }
-    }, 3000);
+    }, 5000);
   }
 
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && state.roomCode && state.pollTimer && state.pendingMutations === 0) {
+      refreshRoomSnapshot().catch(() => {});
+    }
+  });
+
   async function syncAfterMutation(res, event, payload) {
-    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
-      return;
-    }
     if (res && res.snapshot) {
-      if (hasActiveFilters()) {
-        await refreshRoomSnapshot();
-      } else {
-        applySnapshot(res.snapshot);
-      }
+      applyServerSnapshotWithFilters(res.snapshot);
     }
-    handleLiveEvent(event, payload);
+    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+      handleLiveEvent(event, payload);
+    }
   }
 
   function connectWebSocket() {
@@ -413,10 +905,23 @@
       if (msg.event === "pong") return;
 
       if (msg.snapshot) {
-        if (hasActiveFilters()) {
+        if (
+          (msg.event === "connected" || msg.event === "presence_changed") &&
+          state.snapshot &&
+          state.snapshot.room?.code === msg.snapshot.room?.code
+        ) {
+          state.snapshot.online_members = msg.snapshot.online_members || [];
+          renderSquadRoster(
+            state.snapshot.balances,
+            state.snapshot.online_members,
+            state.snapshot.room.currency || "₹"
+          );
+        } else if (state.pendingMutations > 0) {
+          // Wait for in-flight optimistic mutation response to reconcile cleanly
+        } else if (state.isOwner && msg.event === "join_request_updated") {
           await refreshRoomSnapshot();
         } else {
-          applySnapshot(msg.snapshot, { fromWs: true });
+          applyServerSnapshotWithFilters(msg.snapshot, { fromWs: true });
         }
       }
 
@@ -441,10 +946,24 @@
     };
   }
 
+  function markLocalEvent(key) {
+    state.recentLocalEvents.set(key, Date.now() + 8000);
+  }
+
+  function consumeLocalEvent(key) {
+    const exp = state.recentLocalEvents.get(key);
+    if (!exp) return false;
+    state.recentLocalEvents.delete(key);
+    return Date.now() <= exp;
+  }
+
   function handleLiveEvent(event, payload) {
     const currency = state.snapshot?.room?.currency || "₹";
     if (event === "tx_added" && payload.transaction) {
       const tx = payload.transaction;
+      if (consumeLocalEvent(`tx_added:${tx.title}:${tx.amount_cents}:${tx.tx_date}`)) {
+        return;
+      }
       const msg = `${tx.paid_by_name} added ${formatMoney(tx.amount, currency)} • ${tx.title}`;
       pushActivity(msg);
       showToast(msg, "success");
@@ -453,11 +972,16 @@
       const msg = `Removed "${tx.title}" (${formatMoney(tx.amount, currency)})`;
       pushActivity(msg);
     } else if (event === "member_added" && payload.member) {
+      if (consumeLocalEvent(`member_added:${String(payload.member.name || "").toLowerCase()}`)) {
+        return;
+      }
       const msg = `${payload.member.name} joined the squad!`;
       pushActivity(msg);
       showToast(msg, "info");
     } else if (event === "member_removed" && payload.member) {
       pushActivity(`${payload.member.name} left the squad.`);
+    } else if (event === "join_request_updated" && payload.request && state.isOwner) {
+      showToast(`${payload.request.requester_name} requested approval to join!`, "info");
     } else if (event === "presence_changed" && payload.player) {
       if (payload.status === "joined") {
         pushActivity(`${payload.player} is now online in the room.`);
@@ -468,8 +992,17 @@
   }
 
   // Render full snapshot
-  function applySnapshot(snap, { fromWs = false } = {}) {
+  function applySnapshot(
+    snap,
+    { fromWs = false, keepAllTransactions = false, skipDiskCache = false } = {}
+  ) {
     state.snapshot = snap;
+    if (!keepAllTransactions && !hasActiveFilters() && Array.isArray(snap.transactions)) {
+      state.allTransactions = snap.transactions;
+    }
+    if (!skipDiskCache && snap.room?.code && !hasActiveFilters()) {
+      saveCachedSnapshot(snap.room.code, snap);
+    }
     const { room, members, online_members, summary, balances, settlements, daily_report } = snap;
     const currency = room.currency || "₹";
 
@@ -544,6 +1077,9 @@
 
     // Settlements
     renderSettlements(settlements, currency);
+
+    // Admin Join Requests & Access
+    renderJoinRequests(snap.join_requests || []);
 
     // KPIs
     $("kpiTotalSpend").textContent = formatMoney(summary.total_expense, currency);
@@ -627,12 +1163,146 @@
 
     grid.querySelectorAll(".remove-member-btn").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        const memberId = btn.dataset.memberId;
+        const memberId = Number(btn.dataset.memberId);
+        const member = (state.snapshot?.members || []).find((m) => Number(m.id) === memberId);
+        const hasExistingTxs = state.allTransactions.some(
+          (tx) =>
+            Number(tx.paid_by_member_id) === memberId ||
+            (tx.splits || []).some((sp) => Number(sp.member_id) === memberId)
+        );
+        let forceDelete = false;
+        if (hasExistingTxs) {
+          const ok = window.confirm(
+            `Cannot remove '${member?.name || "this member"}' because they are part of existing transactions.\n\nForce remove this roommate and delete their related transactions?`
+          );
+          if (!ok) return;
+          forceDelete = true;
+        }
+        markLocalEvent(`tx_added:${title}:${amtCents}:${txDate}`);
         try {
-          const res = await apiRequest(`/api/rooms/${encodeURIComponent(state.roomCode)}/members/${memberId}`, {
-            method: "DELETE",
-          });
-          await syncAfterMutation(res, "member_removed", { member: res.removed });
+          await runOptimisticMutation(
+            (prevSnap, prevAllTxs) => {
+              const nextMembers = (prevSnap.members || []).filter((m) => Number(m.id) !== memberId);
+              const nextTxs = forceDelete
+                ? prevAllTxs.filter(
+                    (tx) =>
+                      Number(tx.paid_by_member_id) !== memberId &&
+                      !(tx.splits || []).some((sp) => Number(sp.member_id) === memberId)
+                  )
+                : prevAllTxs;
+              return {
+                nextAllTxs: nextTxs,
+                nextSnap: rebuildLocalSnapshot(prevSnap, nextMembers, nextTxs, state.filters),
+              };
+            },
+            () =>
+              apiRequest(
+                `/api/rooms/${encodeURIComponent(state.roomCode)}/members/${memberId}${forceDelete ? "?force=true" : ""}`,
+                { method: "DELETE" }
+              ),
+            forceDelete ? "Roommate removed." : ""
+          );
+        } catch (err) {
+          showToast(err.message, "error");
+        }
+      });
+    });
+  }
+
+  function renderJoinRequests(requests) {
+    const card = $("adminRequestsCard");
+    const listEl = $("joinRequestsList");
+    if (!card || !listEl) return;
+
+    if (!state.isOwner || !requests.length) {
+      card.classList.add("hidden");
+      listEl.innerHTML = "";
+      return;
+    }
+
+    card.classList.remove("hidden");
+    listEl.innerHTML = requests
+      .map((r) => {
+        const isPending = r.status === "pending";
+        return `
+          <div class="request-row">
+            <div class="request-info">
+              <div class="request-name">${escapeHtml(r.requester_name)}</div>
+              <div class="request-sub">${isPending ? "Waiting for 1st-time approval" : "Approved device"}</div>
+            </div>
+            <div class="request-actions">
+              ${
+                isPending
+                  ? `<button type="button" class="btn btn-emerald btn-sm approve-req-btn" data-req-id="${r.id}">Approve</button>
+                     <button type="button" class="btn btn-danger-ghost btn-sm reject-req-btn" data-req-id="${r.id}">Reject</button>`
+                  : `<button type="button" class="btn btn-danger-ghost btn-sm reject-req-btn" data-req-id="${r.id}">Revoke</button>`
+              }
+            </div>
+          </div>`;
+      })
+      .join("");
+
+    listEl.querySelectorAll(".approve-req-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const reqId = Number(btn.dataset.reqId);
+        const reqObj = (state.snapshot?.join_requests || []).find((r) => Number(r.id) === reqId);
+        markLocalEvent(`tx_added:${title}:${amtCents}:${txDate}`);
+        try {
+          await runOptimisticMutation(
+            (prevSnap, prevAllTxs) => {
+              const nextReqs = (prevSnap.join_requests || []).map((r) =>
+                Number(r.id) === reqId ? { ...r, status: "approved" } : r
+              );
+              const nextMembers = [...(prevSnap.members || [])];
+              if (
+                reqObj?.requester_name &&
+                !nextMembers.some((m) => m.name.toLowerCase() === reqObj.requester_name.toLowerCase())
+              ) {
+                nextMembers.push({
+                  id: -Date.now(),
+                  room_code: state.roomCode,
+                  name: reqObj.requester_name,
+                  color: COLORS[nextMembers.length % COLORS.length],
+                });
+              }
+              return {
+                nextAllTxs: prevAllTxs,
+                nextSnap: rebuildLocalSnapshot(prevSnap, nextMembers, prevAllTxs, state.filters, nextReqs),
+              };
+            },
+            () =>
+              apiRequest(
+                `/api/rooms/${encodeURIComponent(state.roomCode)}/join-requests/${reqId}/approve`,
+                { method: "POST" }
+              ),
+            `Approved ${reqObj?.requester_name || "roommate"}!`
+          );
+        } catch (err) {
+          showToast(err.message, "error");
+        }
+      });
+    });
+
+    listEl.querySelectorAll(".reject-req-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const reqId = Number(btn.dataset.reqId);
+        markLocalEvent(`tx_added:${title}:${amtCents}:${txDate}`);
+        try {
+          await runOptimisticMutation(
+            (prevSnap, prevAllTxs) => {
+              const nextReqs = (prevSnap.join_requests || []).filter((r) => Number(r.id) !== reqId);
+              return {
+                nextAllTxs: prevAllTxs,
+                nextSnap: rebuildLocalSnapshot(prevSnap, prevSnap.members || [], prevAllTxs, state.filters, nextReqs),
+              };
+            },
+            () =>
+              apiRequest(
+                `/api/rooms/${encodeURIComponent(state.roomCode)}/join-requests/${reqId}/reject`,
+                { method: "POST" }
+              )
+          );
+          showToast("Access updated.", "info");
         } catch (err) {
           showToast(err.message, "error");
         }
@@ -682,21 +1352,61 @@
         const toId = Number(btn.dataset.to);
         const amt = Number(btn.dataset.amount);
         const title = `Settlement: ${btn.dataset.fromName} → ${btn.dataset.toName}`;
+        const txDate = todayIso();
+        const amtCents = toCents(amt);
+        const members = state.snapshot?.members || [];
+        const payer = members.find((m) => Number(m.id) === fromId);
+        const receiver = members.find((m) => Number(m.id) === toId);
+        const optimisticTx = {
+          id: -Date.now(),
+          room_code: state.roomCode,
+          paid_by_member_id: fromId,
+          paid_by_name: payer?.name || btn.dataset.fromName,
+          paid_by_color: payer?.color || "#10b981",
+          title,
+          category: "Settlement",
+          amount_cents: amtCents,
+          amount: amtCents / 100,
+          tx_date: txDate,
+          tx_type: "settlement",
+          notes: "",
+          created_by_name: state.activePlayer,
+          splits: [
+            {
+              member_id: toId,
+              member_name: receiver?.name || btn.dataset.toName,
+              member_color: receiver?.color || "#f5a623",
+              share_cents: amtCents,
+              share_amount: amtCents / 100,
+            },
+          ],
+        };
+        markLocalEvent(`tx_added:${title}:${amtCents}:${txDate}`);
         try {
-          const res = await apiRequest(`/api/rooms/${encodeURIComponent(state.roomCode)}/transactions`, {
-            method: "POST",
-            body: JSON.stringify({
-              paid_by_member_id: fromId,
-              title,
-              amount: amt,
-              tx_date: todayIso(),
-              category: "Settlement",
-              tx_type: "settlement",
-              created_by_name: state.activePlayer,
-              split_member_ids: [toId],
-            }),
-          });
-          await syncAfterMutation(res, "tx_added", { transaction: res.transaction });
+          await runOptimisticMutation(
+            (prevSnap, prevAllTxs) => {
+              const nextTxs = [optimisticTx, ...prevAllTxs];
+              return {
+                nextAllTxs: nextTxs,
+                nextSnap: rebuildLocalSnapshot(prevSnap, prevSnap.members || [], nextTxs, state.filters),
+              };
+            },
+            () =>
+              apiRequest(`/api/rooms/${encodeURIComponent(state.roomCode)}/transactions`, {
+                method: "POST",
+                body: JSON.stringify({
+                  paid_by_member_id: fromId,
+                  title,
+                  amount: amt,
+                  tx_date: txDate,
+                  category: "Settlement",
+                  tx_type: "settlement",
+                  created_by_name: state.activePlayer,
+                  split_member_ids: [toId],
+                }),
+              }),
+            `${title} recorded!`
+          );
         } catch (err) {
           showToast(err.message, "error");
         }
@@ -793,12 +1503,22 @@
 
     container.querySelectorAll(".tx-delete-btn").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        const txId = btn.dataset.txId;
+        const txId = Number(btn.dataset.txId);
+        markLocalEvent(`tx_added:${title}:${amtCents}:${txDate}`);
         try {
-          const res = await apiRequest(`/api/rooms/${encodeURIComponent(state.roomCode)}/transactions/${txId}`, {
-            method: "DELETE",
-          });
-          await syncAfterMutation(res, "tx_deleted", { transaction: res.deleted });
+          await runOptimisticMutation(
+            (prevSnap, prevAllTxs) => {
+              const nextTxs = prevAllTxs.filter((tx) => Number(tx.id) !== txId);
+              return {
+                nextAllTxs: nextTxs,
+                nextSnap: rebuildLocalSnapshot(prevSnap, prevSnap.members || [], nextTxs, state.filters),
+              };
+            },
+            () =>
+              apiRequest(`/api/rooms/${encodeURIComponent(state.roomCode)}/transactions/${txId}`, {
+                method: "DELETE",
+              })
+          );
         } catch (err) {
           showToast(err.message, "error");
         }
@@ -820,6 +1540,12 @@
 
     $("createRoomForm").addEventListener("submit", async (e) => {
       e.preventDefault();
+      const submitBtn = e.target.querySelector("button[type='submit']");
+      const origLabel = submitBtn ? submitBtn.textContent : "";
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = "CREATING FLAT...";
+      }
       const name = formatFlatTitle($("roomNameInput").value);
       const currency = $("currencySelect").value;
       const code = $("customCodeInput").value.trim().toUpperCase() || null;
@@ -834,15 +1560,21 @@
             code,
             owner_name: state.lobbyMembers[0] || "",
             claim_owner: true,
+            require_approval: true,
           }),
         });
         if (snap.owner_token) {
           localStorage.setItem(`squadroom_owner_${snap.room.code}`, snap.owner_token);
         }
         showToast(`${formatFlatTitle(snap.room.name)} (#${snap.room.code}) created!`, "success");
-        await enterRoom(snap.room.code);
+        await enterRoom(snap.room.code, snap);
       } catch (err) {
         showToast(err.message, "error");
+      } finally {
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          submitBtn.textContent = origLabel;
+        }
       }
     });
 
@@ -883,8 +1615,77 @@
 
     $("joinRoomForm").addEventListener("submit", async (e) => {
       e.preventDefault();
-      await enterRoom($("joinCodeInput").value);
+      const submitBtn = e.target.querySelector("button[type='submit']");
+      const origLabel = submitBtn ? submitBtn.textContent : "";
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = "JOINING...";
+      }
+      try {
+        await enterRoom($("joinCodeInput").value);
+      } finally {
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          submitBtn.textContent = origLabel;
+        }
+      }
     });
+
+    if ($("joinRequestForm")) {
+      $("joinRequestForm").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        if (!gateRoomCode) return;
+        const name = $("gatePlayerName").value.trim();
+        if (!name) return;
+        try {
+          const res = await apiRequest(
+            `/api/rooms/${encodeURIComponent(gateRoomCode)}/join-requests`,
+            {
+              method: "POST",
+              body: JSON.stringify({ device_id: getDeviceId(), name }),
+            }
+          );
+          localStorage.setItem(`squadroom_player_${gateRoomCode}`, name);
+          if (res.access_status === "approved") {
+            await enterRoom(gateRoomCode);
+          } else {
+            showApprovalGate(gateRoomCode, $("gateRoomName").textContent, "pending");
+            showToast("Approval request sent to the Flat Admin!", "success");
+          }
+        } catch (err) {
+          showToast(err.message, "error");
+        }
+      });
+    }
+
+    if ($("gateBackBtn")) {
+      $("gateBackBtn").addEventListener("click", leaveRoom);
+    }
+
+    if ($("gateAdminUnlockBtn")) {
+      $("gateAdminUnlockBtn").addEventListener("click", async () => {
+        if (!gateRoomCode) return;
+        const entered = window.prompt("Enter the Owner Key for this flat:");
+        if (!entered || !entered.trim()) return;
+        try {
+          const res = await apiRequest(
+            `/api/rooms/${encodeURIComponent(gateRoomCode)}/verify-owner`,
+            {
+              method: "POST",
+              headers: { "X-Owner-Token": entered.trim() },
+            }
+          );
+          if (res.is_owner) {
+            localStorage.setItem(`squadroom_owner_${gateRoomCode}`, entered.trim());
+            await enterRoom(gateRoomCode);
+          } else {
+            showToast("Invalid Owner Key.", "error");
+          }
+        } catch (err) {
+          showToast(err.message || "Could not verify Owner Key.", "error");
+        }
+      });
+    }
 
     $("refreshRoomsBtn").addEventListener("click", () => {
       renderRecentRooms();
@@ -934,14 +1735,38 @@
       const input = $("addMemberInput");
       const name = input.value.trim();
       if (!name) return;
+      input.value = "";
+      markLocalEvent(`member_added:${name.toLowerCase()}`);
       try {
-        const res = await apiRequest(`/api/rooms/${encodeURIComponent(state.roomCode)}/members`, {
-          method: "POST",
-          body: JSON.stringify({ name }),
-        });
-        input.value = "";
-        await syncAfterMutation(res, "member_added", { member: res.member });
+        await runOptimisticMutation(
+          (prevSnap, prevAllTxs) => {
+            const members = prevSnap.members || [];
+            if (members.some((m) => m.name.toLowerCase() === name.toLowerCase())) {
+              throw new Error(`'${name}' is already in this room.`);
+            }
+            const nextMembers = [
+              ...members,
+              {
+                id: -Date.now(),
+                room_code: state.roomCode,
+                name,
+                color: COLORS[members.length % COLORS.length],
+              },
+            ];
+            return {
+              nextAllTxs: prevAllTxs,
+              nextSnap: rebuildLocalSnapshot(prevSnap, nextMembers, prevAllTxs, state.filters),
+            };
+          },
+          () =>
+            apiRequest(`/api/rooms/${encodeURIComponent(state.roomCode)}/members`, {
+              method: "POST",
+              body: JSON.stringify({ name }),
+            }),
+          `${name} joined the squad!`
+        );
       } catch (err) {
+        input.value = name;
         showToast(err.message, "error");
       }
     });
@@ -980,17 +1805,66 @@
         created_by_name: state.activePlayer,
       };
 
+      const members = state.snapshot?.members || [];
+      const payer = members.find((m) => Number(m.id) === paid_by_member_id);
+      const amountCents = toCents(amount);
+      const splitCents = splitAmountEquallyCents(
+        amountCents,
+        members.map((m) => Number(m.id))
+      );
+      const memberLookup = new Map(members.map((m) => [Number(m.id), m]));
+      const optimisticTx = {
+        id: -Date.now(),
+        room_code: state.roomCode,
+        paid_by_member_id,
+        paid_by_name: payer?.name || "Member",
+        paid_by_color: payer?.color || "#f5a623",
+        title,
+        category,
+        amount_cents: amountCents,
+        amount: amountCents / 100,
+        tx_date,
+        tx_type: "expense",
+        notes: "",
+        created_by_name: state.activePlayer,
+        splits: splitCents.map((sp) => {
+          const m = memberLookup.get(sp.member_id);
+          return {
+            member_id: sp.member_id,
+            member_name: m?.name || "",
+            member_color: m?.color || "#f5a623",
+            share_cents: sp.share_cents,
+            share_amount: sp.share_cents / 100,
+          };
+        }),
+      };
+
+      $("txAmount").value = "";
+      if ($("txTitle")) $("txTitle").value = "";
+      state.selectedCategory = "General";
+      document.querySelectorAll(".preset-chip").forEach((c) => c.classList.remove("active"));
+
+      const currency = state.snapshot?.room?.currency || "₹";
+      markLocalEvent(`tx_added:${title}:${amountCents}:${tx_date}`);
       try {
-        const res = await apiRequest(`/api/rooms/${encodeURIComponent(state.roomCode)}/transactions`, {
-          method: "POST",
-          body: JSON.stringify(payload),
-        });
-        $("txAmount").value = "";
-        if ($("txTitle")) $("txTitle").value = "";
-        state.selectedCategory = "General";
-        document.querySelectorAll(".preset-chip").forEach((c) => c.classList.remove("active"));
-        await syncAfterMutation(res, "tx_added", { transaction: res.transaction });
+        await runOptimisticMutation(
+          (prevSnap, prevAllTxs) => {
+            const nextTxs = [optimisticTx, ...prevAllTxs];
+            return {
+              nextAllTxs: nextTxs,
+              nextSnap: rebuildLocalSnapshot(prevSnap, prevSnap.members || [], nextTxs, state.filters),
+            };
+          },
+          () =>
+            apiRequest(`/api/rooms/${encodeURIComponent(state.roomCode)}/transactions`, {
+              method: "POST",
+              body: JSON.stringify(payload),
+            }),
+          `${optimisticTx.paid_by_name} added ${formatMoney(optimisticTx.amount, currency)} • ${title}`
+        );
       } catch (err) {
+        $("txAmount").value = String(amount);
+        if ($("txTitle")) $("txTitle").value = title;
         showToast(err.message, "error");
       }
     });
@@ -998,6 +1872,7 @@
     if ($("filterMonth")) {
       $("filterMonth").addEventListener("change", async () => {
         state.filters.month = $("filterMonth").value;
+        if (applyLocalFiltersNow()) return;
         try {
           await refreshRoomSnapshot();
         } catch (err) {
@@ -1014,6 +1889,7 @@
         member_id: $("filterMember").value,
         category: $("filterCategory").value,
       };
+      if (applyLocalFiltersNow()) return;
       try {
         await refreshRoomSnapshot();
       } catch (err) {
@@ -1028,6 +1904,7 @@
       $("filterTo").value = "";
       $("filterMember").value = "";
       $("filterCategory").value = "";
+      if (applyLocalFiltersNow()) return;
       try {
         await refreshRoomSnapshot();
       } catch (err) {
@@ -1039,12 +1916,16 @@
   // Boot
   syncHeroFlatPreview();
   renderLobbyMembers();
-  renderRecentRooms();
   bindEvents();
 
   const urlParams = new URLSearchParams(window.location.search);
   const roomFromUrl = urlParams.get("room");
+  const lastSavedRoom = localStorage.getItem("squadroom_last_room");
   if (roomFromUrl) {
     enterRoom(roomFromUrl);
+  } else if (lastSavedRoom) {
+    enterRoom(lastSavedRoom);
+  } else {
+    renderRecentRooms();
   }
 })();

@@ -330,6 +330,7 @@ def create_room_endpoint(req: CreateRoomRequest) -> dict[str, Any]:
         online_members=manager.online_players(room["code"]),
         is_owner=True,
         room=room,
+        all_transactions=[],
     )
     if owner_token:
         snap["owner_token"] = owner_token
@@ -467,11 +468,17 @@ async def add_member_endpoint(
     code: str, req: AddMemberRequest, request: Request
 ) -> dict[str, Any]:
     """Add a new person to the room and notify all connected squad members."""
-    def _work() -> tuple[dict[str, Any], dict[str, Any]]:
+    lite = request.headers.get("X-Lite-Response") == "1" and not manager.has_connections(code)
+
+    def _work() -> tuple[dict[str, Any], dict[str, Any] | None]:
         _require_owner(code, request)
         member = database.add_member(code, req.name, req.color)
-        snap = settlement.build_room_snapshot(
-            code, online_members=manager.online_players(code), is_owner=True
+        snap = (
+            None
+            if lite
+            else settlement.build_room_snapshot(
+                code, online_members=manager.online_players(code), is_owner=True
+            )
         )
         return member, snap
 
@@ -482,13 +489,15 @@ async def add_member_endpoint(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    if manager.has_connections(code):
+    if snap is not None and manager.has_connections(code):
         await manager.broadcast_room_update(
             code,
             "member_added",
             {"member": member},
             snapshot=_broadcast_view_of_snapshot(snap),
         )
+    if snap is None:
+        return {"member": member}
     return {"member": member, "snapshot": snap}
 
 
@@ -500,11 +509,17 @@ async def remove_member_endpoint(
     force: bool = Query(default=False),
 ) -> dict[str, Any]:
     """Remove a member from the room (admin only; force=True cascades entries)."""
-    def _work() -> tuple[dict[str, Any], dict[str, Any]]:
+    lite = request.headers.get("X-Lite-Response") == "1" and not manager.has_connections(code)
+
+    def _work() -> tuple[dict[str, Any], dict[str, Any] | None]:
         _require_owner(code, request)
         removed = database.remove_member(code, member_id, force=force)
-        snap = settlement.build_room_snapshot(
-            code, online_members=manager.online_players(code), is_owner=True
+        snap = (
+            None
+            if lite
+            else settlement.build_room_snapshot(
+                code, online_members=manager.online_players(code), is_owner=True
+            )
         )
         return removed, snap
 
@@ -515,13 +530,15 @@ async def remove_member_endpoint(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    if manager.has_connections(code):
+    if snap is not None and manager.has_connections(code):
         await manager.broadcast_room_update(
             code,
             "member_removed",
             {"member": removed},
             snapshot=_broadcast_view_of_snapshot(snap),
         )
+    if snap is None:
+        return {"removed": removed}
     return {"removed": removed, "snapshot": snap}
 
 
@@ -546,6 +563,8 @@ async def add_transaction_endpoint(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    lite = request.headers.get("X-Lite-Response") == "1" and not manager.has_connections(code)
+
     def _work() -> tuple[dict[str, Any] | None, dict[str, Any] | None, JSONResponse | None]:
         room, is_owner, denied = _check_room_access(code, request)
         if denied is not None:
@@ -569,11 +588,15 @@ async def add_transaction_endpoint(
             custom_splits=custom_cents,
             room_verified=True,
         )
-        snap = settlement.build_room_snapshot(
-            code,
-            online_members=manager.online_players(code),
-            is_owner=is_owner,
-            room=room,
+        snap = (
+            None
+            if lite
+            else settlement.build_room_snapshot(
+                code,
+                online_members=manager.online_players(code),
+                is_owner=is_owner,
+                room=room,
+            )
         )
         return tx, snap, None
 
@@ -586,15 +609,17 @@ async def add_transaction_endpoint(
 
     if denied is not None:
         return denied
-    assert tx is not None and snap is not None
+    assert tx is not None
 
-    if manager.has_connections(code):
+    if snap is not None and manager.has_connections(code):
         await manager.broadcast_room_update(
             code,
             "tx_added",
             {"transaction": tx},
             snapshot=_broadcast_view_of_snapshot(snap),
         )
+    if snap is None:
+        return {"transaction": tx}
     return {"transaction": tx, "snapshot": snap}
 
 
@@ -603,11 +628,17 @@ async def delete_transaction_endpoint(
     code: str, tx_id: int, request: Request
 ) -> dict[str, Any]:
     """Delete a transaction and broadcast the updated ledger to everyone in the room."""
-    def _work() -> tuple[dict[str, Any], dict[str, Any]]:
+    lite = request.headers.get("X-Lite-Response") == "1" and not manager.has_connections(code)
+
+    def _work() -> tuple[dict[str, Any], dict[str, Any] | None]:
         _require_owner(code, request)
         deleted = database.delete_transaction(code, tx_id)
-        snap = settlement.build_room_snapshot(
-            code, online_members=manager.online_players(code), is_owner=True
+        snap = (
+            None
+            if lite
+            else settlement.build_room_snapshot(
+                code, online_members=manager.online_players(code), is_owner=True
+            )
         )
         return deleted, snap
 
@@ -616,13 +647,15 @@ async def delete_transaction_endpoint(
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    if manager.has_connections(code):
+    if snap is not None and manager.has_connections(code):
         await manager.broadcast_room_update(
             code,
             "tx_deleted",
             {"transaction": deleted},
             snapshot=_broadcast_view_of_snapshot(snap),
         )
+    if snap is None:
+        return {"deleted": deleted}
     return {"deleted": deleted, "snapshot": snap}
 
 

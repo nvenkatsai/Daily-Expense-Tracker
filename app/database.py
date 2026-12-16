@@ -787,15 +787,24 @@ def create_room(
             (room_code, clean_name, clean_currency, clean_owner_name, owner_token, approval_flag, now),
         )
 
-        for idx, m_name in enumerate(clean_members):
-            color = PLAYER_COLORS[idx % len(PLAYER_COLORS)]
-            conn.execute(
+        if clean_members:
+            conn.executemany(
                 "INSERT INTO members (room_code, name, color, created_at) VALUES (?, ?, ?, ?)",
-                (room_code, m_name, color, now),
+                [
+                    (room_code, m_name, PLAYER_COLORS[idx % len(PLAYER_COLORS)], now)
+                    for idx, m_name in enumerate(clean_members)
+                ],
             )
 
-    room_row = get_room_row(room_code)
-    assert room_row is not None
+    room_row: dict[str, Any] = {
+        "code": room_code,
+        "name": clean_name,
+        "currency": clean_currency,
+        "owner_name": clean_owner_name,
+        "require_approval": bool(approval_flag),
+        "created_at": now,
+        "has_owner_lock": bool(owner_token),
+    }
     if owner_token:
         room_row["owner_token"] = owner_token
     return room_row

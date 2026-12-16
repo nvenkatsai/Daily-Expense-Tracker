@@ -12,6 +12,7 @@
     snapshot: null,
     allTransactions: [],
     pendingMutations: 0,
+    snapshotEpoch: 0,
     recentLocalEvents: new Map(),
     activePlayer: "",
     ownerToken: "",
@@ -116,7 +117,7 @@
     container.appendChild(el);
     setTimeout(() => {
       el.remove();
-    }, 3600);
+    }, variant === "error" ? 7000 : 3600);
   }
 
   function pushActivity() {
@@ -301,14 +302,15 @@
   // API helper
   async function apiRequest(url, options = {}) {
     const ownerHeaders = state.ownerToken ? { "X-Owner-Token": state.ownerToken } : {};
+    const { headers: extraHeaders, ...restOptions } = options;
     const res = await fetch(url, {
+      ...restOptions,
       headers: {
         "Content-Type": "application/json",
         "X-Device-Id": getDeviceId(),
         ...ownerHeaders,
-        ...(options.headers || {}),
+        ...(extraHeaders || {}),
       },
-      ...options,
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
@@ -630,12 +632,13 @@
     return true;
   }
 
-  async function runOptimisticMutation(buildNextState, requestFn, successToast = "") {
+  async function runOptimisticMutation(buildNextState, requestFn, successToast = "", reconcileFn = null) {
     if (!state.snapshot) return;
     const prevAllTxs = state.allTransactions;
     const prevSnap = state.snapshot;
 
     const { nextAllTxs, nextSnap } = buildNextState(prevSnap, prevAllTxs);
+    state.snapshotEpoch += 1;
     state.allTransactions = nextAllTxs;
     applySnapshot(nextSnap, { keepAllTransactions: true, skipDiskCache: true });
     if (successToast) showToast(successToast, "success");
@@ -644,13 +647,27 @@
     try {
       const res = await requestFn();
       state.pendingMutations = Math.max(0, state.pendingMutations - 1);
-      if (state.pendingMutations === 0 && res && res.snapshot) {
-        applyServerSnapshotWithFilters(res.snapshot);
+      if (res && res.snapshot) {
+        if (state.pendingMutations === 0) {
+          applyServerSnapshotWithFilters(res.snapshot);
+        }
+      } else if (res && reconcileFn) {
+        const reconciled = reconcileFn(res, state.snapshot, state.allTransactions);
+        if (reconciled) {
+          state.allTransactions = reconciled.nextAllTxs;
+          applySnapshot(reconciled.nextSnap, {
+            keepAllTransactions: true,
+            skipDiskCache: state.pendingMutations > 0,
+          });
+        }
+      } else if (state.pendingMutations === 0 && state.snapshot) {
+        saveCachedSnapshot(state.snapshot.room?.code, state.snapshot);
       }
       return res;
     } catch (err) {
       state.pendingMutations = Math.max(0, state.pendingMutations - 1);
       if (state.pendingMutations === 0) {
+        state.snapshotEpoch += 1;
         state.allTransactions = prevAllTxs;
         applySnapshot(prevSnap, { keepAllTransactions: true });
       }
@@ -676,8 +693,9 @@
 
   async function refreshRoomSnapshot() {
     if (!state.roomCode) return;
+    const startEpoch = state.snapshotEpoch;
     const snap = await apiRequest(`/api/rooms/${encodeURIComponent(state.roomCode)}`);
-    if (state.pendingMutations === 0) {
+    if (state.pendingMutations === 0 && state.snapshotEpoch === startEpoch) {
       applyServerSnapshotWithFilters(snap);
     }
   }
@@ -744,6 +762,7 @@
     if (!code) return;
 
     state.ownerToken = localStorage.getItem(`squadroom_owner_${code}`) || "";
+    const startEpoch = state.snapshotEpoch;
     const cachedSnap = !prefetchedSnap ? getCachedSnapshot(code) : null;
     if (cachedSnap) {
       activateRoomView(cachedSnap);
@@ -764,7 +783,11 @@
       if (!cachedSnap) {
         activateRoomView(snap);
         startRealtimeSync(snap);
-      } else if (state.roomCode === code && state.pendingMutations === 0) {
+      } else if (
+        state.roomCode === code &&
+        state.pendingMutations === 0 &&
+        state.snapshotEpoch === startEpoch
+      ) {
         applyServerSnapshotWithFilters(snap);
         if (snap.ws_supported === false) {
           startRealtimeSync(snap);
@@ -1178,7 +1201,6 @@
           if (!ok) return;
           forceDelete = true;
         }
-        markLocalEvent(`tx_added:${title}:${amtCents}:${txDate}`);
         try {
           await runOptimisticMutation(
             (prevSnap, prevAllTxs) => {
@@ -1198,7 +1220,7 @@
             () =>
               apiRequest(
                 `/api/rooms/${encodeURIComponent(state.roomCode)}/members/${memberId}${forceDelete ? "?force=true" : ""}`,
-                { method: "DELETE" }
+                { method: "DELETE", headers: { "X-Lite-Response": "1" } }
               ),
             forceDelete ? "Roommate removed." : ""
           );
@@ -1246,7 +1268,6 @@
       btn.addEventListener("click", async () => {
         const reqId = Number(btn.dataset.reqId);
         const reqObj = (state.snapshot?.join_requests || []).find((r) => Number(r.id) === reqId);
-        markLocalEvent(`tx_added:${title}:${amtCents}:${txDate}`);
         try {
           await runOptimisticMutation(
             (prevSnap, prevAllTxs) => {
@@ -1286,7 +1307,6 @@
     listEl.querySelectorAll(".reject-req-btn").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const reqId = Number(btn.dataset.reqId);
-        markLocalEvent(`tx_added:${title}:${amtCents}:${txDate}`);
         try {
           await runOptimisticMutation(
             (prevSnap, prevAllTxs) => {
@@ -1357,8 +1377,9 @@
         const members = state.snapshot?.members || [];
         const payer = members.find((m) => Number(m.id) === fromId);
         const receiver = members.find((m) => Number(m.id) === toId);
+        const tempTxId = -Date.now();
         const optimisticTx = {
-          id: -Date.now(),
+          id: tempTxId,
           room_code: state.roomCode,
           paid_by_member_id: fromId,
           paid_by_name: payer?.name || btn.dataset.fromName,
@@ -1394,6 +1415,7 @@
             () =>
               apiRequest(`/api/rooms/${encodeURIComponent(state.roomCode)}/transactions`, {
                 method: "POST",
+                headers: { "X-Lite-Response": "1" },
                 body: JSON.stringify({
                   paid_by_member_id: fromId,
                   title,
@@ -1405,7 +1427,15 @@
                   split_member_ids: [toId],
                 }),
               }),
-            `${title} recorded!`
+            `${title} recorded!`,
+            (res, curSnap, curAllTxs) => {
+              if (!res.transaction) return null;
+              const nextTxs = curAllTxs.map((t) => (t.id === tempTxId ? res.transaction : t));
+              return {
+                nextAllTxs: nextTxs,
+                nextSnap: rebuildLocalSnapshot(curSnap, curSnap.members || [], nextTxs, state.filters),
+              };
+            }
           );
         } catch (err) {
           showToast(err.message, "error");
@@ -1504,7 +1534,6 @@
     container.querySelectorAll(".tx-delete-btn").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const txId = Number(btn.dataset.txId);
-        markLocalEvent(`tx_added:${title}:${amtCents}:${txDate}`);
         try {
           await runOptimisticMutation(
             (prevSnap, prevAllTxs) => {
@@ -1517,6 +1546,7 @@
             () =>
               apiRequest(`/api/rooms/${encodeURIComponent(state.roomCode)}/transactions/${txId}`, {
                 method: "DELETE",
+                headers: { "X-Lite-Response": "1" },
               })
           );
         } catch (err) {
@@ -1735,6 +1765,7 @@
       const input = $("addMemberInput");
       const name = input.value.trim();
       if (!name) return;
+      const tempMemberId = -Date.now();
       input.value = "";
       markLocalEvent(`member_added:${name.toLowerCase()}`);
       try {
@@ -1747,7 +1778,7 @@
             const nextMembers = [
               ...members,
               {
-                id: -Date.now(),
+                id: tempMemberId,
                 room_code: state.roomCode,
                 name,
                 color: COLORS[members.length % COLORS.length],
@@ -1761,9 +1792,20 @@
           () =>
             apiRequest(`/api/rooms/${encodeURIComponent(state.roomCode)}/members`, {
               method: "POST",
+              headers: { "X-Lite-Response": "1" },
               body: JSON.stringify({ name }),
             }),
-          `${name} joined the squad!`
+          `${name} joined the squad!`,
+          (res, curSnap, curAllTxs) => {
+            if (!res.member) return null;
+            const nextMembers = (curSnap.members || []).map((m) =>
+              m.id === tempMemberId ? res.member : m
+            );
+            return {
+              nextAllTxs: curAllTxs,
+              nextSnap: rebuildLocalSnapshot(curSnap, nextMembers, curAllTxs, state.filters),
+            };
+          }
         );
       } catch (err) {
         input.value = name;
@@ -1813,8 +1855,9 @@
         members.map((m) => Number(m.id))
       );
       const memberLookup = new Map(members.map((m) => [Number(m.id), m]));
+      const tempTxId = -Date.now();
       const optimisticTx = {
-        id: -Date.now(),
+        id: tempTxId,
         room_code: state.roomCode,
         paid_by_member_id,
         paid_by_name: payer?.name || "Member",
@@ -1858,9 +1901,18 @@
           () =>
             apiRequest(`/api/rooms/${encodeURIComponent(state.roomCode)}/transactions`, {
               method: "POST",
+              headers: { "X-Lite-Response": "1" },
               body: JSON.stringify(payload),
             }),
-          `${optimisticTx.paid_by_name} added ${formatMoney(optimisticTx.amount, currency)} • ${title}`
+          `${optimisticTx.paid_by_name} added ${formatMoney(optimisticTx.amount, currency)} • ${title}`,
+          (res, curSnap, curAllTxs) => {
+            if (!res.transaction) return null;
+            const nextTxs = curAllTxs.map((t) => (t.id === tempTxId ? res.transaction : t));
+            return {
+              nextAllTxs: nextTxs,
+              nextSnap: rebuildLocalSnapshot(curSnap, curSnap.members || [], nextTxs, state.filters),
+            };
+          }
         );
       } catch (err) {
         $("txAmount").value = String(amount);

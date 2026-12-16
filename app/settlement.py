@@ -286,7 +286,6 @@ def build_room_snapshot(
         "settlements": settlements,
         "daily_report": daily_report,
         "transactions": filtered_transactions,
-        "recurring_bills": database.list_recurring_bills(code),
         "join_requests": (
             database.list_room_access_requests(code)
             if (room_out["is_owner"] and room_out.get("require_approval"))

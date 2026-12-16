@@ -1565,6 +1565,13 @@ select:focus {
   color: var(--text-primary);
 }
 
+.tx-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.tx-edit-btn,
 .tx-delete-btn {
   display: inline-flex;
   align-items: center;
@@ -1580,6 +1587,12 @@ select:focus {
   font-size: 0.78rem;
   font-weight: 600;
   transition: all 0.15s ease;
+}
+
+.tx-edit-btn:hover {
+  color: var(--amber-bright);
+  border-color: rgba(245, 166, 35, 0.38);
+  background: rgba(245, 166, 35, 0.14);
 }
 
 .tx-delete-btn:hover {
@@ -1816,7 +1829,7 @@ select:focus {
   color: #fff;
 }
 
-/* Split Selector & Custom Splits */
+/* Split Selector */
 .split-box {
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
@@ -1853,42 +1866,6 @@ select:focus {
   font-size: 0.74rem;
 }
 
-.split-mode-toggle {
-  display: inline-flex;
-  background: rgba(5, 8, 15, 0.75);
-  border: 1px solid var(--border-subtle);
-  border-radius: 999px;
-  padding: 2px;
-  gap: 2px;
-}
-
-.split-mode-btn {
-  background: transparent;
-  border: none;
-  color: var(--text-muted);
-  font-size: 0.72rem;
-  font-weight: 700;
-  padding: 4px 10px;
-  border-radius: 999px;
-  cursor: pointer;
-  transition: background 0.16s ease, color 0.16s ease;
-}
-
-.split-mode-btn.active {
-  background: rgba(245, 166, 35, 0.2);
-  color: var(--amber-bright);
-}
-
-.split-panel {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.split-panel.hidden {
-  display: none;
-}
-
 .split-member-chips {
   display: flex;
   flex-wrap: wrap;
@@ -1916,118 +1893,36 @@ select:focus {
   color: var(--text-primary);
 }
 
-.split-panel-actions,
-.split-custom-footer {
+/* Edit Expense Modal */
+.edit-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 950;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 0.74rem;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(5, 8, 15, 0.82);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
 }
 
-.split-custom-list {
+.edit-modal-backdrop.hidden {
+  display: none;
+}
+
+.edit-modal-card {
+  width: 100%;
+  max-width: 480px;
+  padding: 24px;
+}
+
+.edit-modal-actions {
   display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.split-custom-row {
-  display: grid;
-  grid-template-columns: 1fr 112px;
   align-items: center;
+  justify-content: flex-end;
   gap: 10px;
-}
-
-.split-custom-name {
-  font-size: 0.82rem;
-  font-weight: 600;
-  color: var(--text-secondary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.split-custom-input {
-  padding: 6px 9px !important;
-  font-family: var(--font-mono);
-  font-size: 0.82rem !important;
-  text-align: right;
-}
-
-.split-status-ok {
-  color: var(--emerald-bright);
-  font-weight: 600;
-}
-
-.split-status-bad {
-  color: var(--amber-bright);
-  font-weight: 600;
-}
-
-/* Recurring Flat Bills */
-.recurring-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin-bottom: 14px;
-}
-
-.recurring-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 10px 12px;
-  border-radius: var(--radius-md);
-  background: rgba(9, 13, 22, 0.62);
-  border: 1px solid var(--border-subtle);
-}
-
-.recurring-info {
-  min-width: 0;
-}
-
-.recurring-title {
-  font-weight: 700;
-  font-size: 0.88rem;
-  color: var(--text-primary);
-}
-
-.recurring-sub {
-  font-size: 0.74rem;
-  color: var(--text-muted);
-  margin-top: 2px;
-}
-
-.recurring-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-}
-
-.recurring-form {
-  padding-top: 12px;
-  border-top: 1px solid var(--border-subtle);
-}
-
-.rec-preset-chip {
-  background: rgba(9, 13, 22, 0.65);
-  border: 1px solid var(--border-subtle);
-  color: var(--text-secondary);
-  border-radius: 999px;
-  padding: 4px 10px;
-  font-size: 0.74rem;
-  font-weight: 600;
-  cursor: pointer;
-  transition: border-color 0.16s ease, color 0.16s ease, background 0.16s ease;
-}
-
-.rec-preset-chip:hover,
-.rec-preset-chip.active {
-  border-color: rgba(52, 211, 153, 0.55);
-  background: rgba(16, 185, 129, 0.14);
-  color: var(--emerald-bright);
+  margin-top: 4px;
 }
 
 /* Toasts */
@@ -2134,7 +2029,7 @@ select:focus {
     padding: 12px 14px;
   }
 
-  .tx-delete-btn {
+  .tx-actions {
     grid-column: 3;
   }
 }

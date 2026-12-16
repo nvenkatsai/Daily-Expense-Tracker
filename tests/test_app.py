@@ -836,21 +836,22 @@ class SquadRoomAppTest(unittest.TestCase):
         )
         self.assertEqual(readd.status_code, 201)
 
-    def test_recurring_flat_bills_and_ui_split_controls(self) -> None:
-        # Verify split selector & recurring bills UI markup are served
+    def test_edit_transaction_after_broadcast_and_equal_split_ui(self) -> None:
+        # Verify equal split selector & edit modal are served (without custom split or recurring UI)
         home = self.client.get("/")
         self.assertEqual(home.status_code, 200)
         self.assertIn("splitOptionsBox", home.text)
-        self.assertIn("splitModeCustomBtn", home.text)
-        self.assertIn("recurringBillForm", home.text)
-        self.assertIn("postAllRecurringBtn", home.text)
+        self.assertIn("splitMemberChips", home.text)
+        self.assertIn("editTxModal", home.text)
+        self.assertNotIn("splitModeCustomBtn", home.text)
+        self.assertNotIn("recurringBillForm", home.text)
 
         create_res = self.client.post(
             "/api/rooms",
             json={
-                "name": "Flat 606",
+                "name": "Flat 707",
                 "members": ["Alice", "Bob", "Carol"],
-                "code": "REC606",
+                "code": "EDIT77",
                 "require_approval": True,
             },
         )
@@ -858,90 +859,109 @@ class SquadRoomAppTest(unittest.TestCase):
         owner_token = create_res.json()["owner_token"]
         members = {m["name"]: m["id"] for m in create_res.json()["members"]}
 
-        # Unapproved caller cannot create or post recurring bills
-        unauth_create = self.client.post(
-            "/api/rooms/REC606/recurring-bills",
-            headers={"X-Device-Id": "dev-stranger"},
-            json={
-                "paid_by_member_id": members["Alice"],
-                "title": "Monthly Rent",
-                "amount": 15000.0,
-                "category": "Rent",
-            },
-        )
-        self.assertEqual(unauth_create.status_code, 403)
-
-        # Owner saves two recurring bills: Rent (all 3) and Wi-Fi (Alice + Bob only)
-        b1 = self.client.post(
-            "/api/rooms/REC606/recurring-bills",
+        # Approve Bob
+        req_id = self.client.post(
+            "/api/rooms/EDIT77/join-requests",
+            json={"device_id": "dev-bob", "name": "Bob"},
+        ).json()["request"]["id"]
+        self.client.post(
+            f"/api/rooms/EDIT77/join-requests/{req_id}/approve",
             headers={"X-Owner-Token": owner_token},
-            json={
-                "paid_by_member_id": members["Alice"],
-                "title": "Monthly Rent",
-                "amount": 15000.0,
-                "category": "Rent",
-                "created_by_name": "Alice",
-            },
         )
-        self.assertEqual(b1.status_code, 201)
-        b1_id = b1.json()["bill"]["id"]
 
-        b2 = self.client.post(
-            "/api/rooms/REC606/recurring-bills",
-            headers={"X-Owner-Token": owner_token},
+        # Bob broadcasts an expense split across all 3
+        tx_res = self.client.post(
+            "/api/rooms/EDIT77/transactions",
+            headers={"X-Device-Id": "dev-bob"},
             json={
                 "paid_by_member_id": members["Bob"],
-                "title": "Wi-Fi",
-                "amount": 1000.0,
-                "category": "Utilities",
-                "split_member_ids": [members["Alice"], members["Bob"]],
-                "created_by_name": "Bob",
+                "title": "Groceries",
+                "amount": 300.0,
+                "tx_date": "2026-12-16",
+                "category": "Groceries",
             },
         )
-        self.assertEqual(b2.status_code, 201)
-        b2_id = b2.json()["bill"]["id"]
+        self.assertEqual(tx_res.status_code, 201)
+        tx_id = tx_res.json()["transaction"]["id"]
 
-        # Post all recurring bills in one click and verify WebSocket broadcast + balances
+        # Unapproved stranger cannot edit
+        self.assertEqual(
+            self.client.put(
+                f"/api/rooms/EDIT77/transactions/{tx_id}",
+                headers={"X-Device-Id": "dev-stranger"},
+                json={
+                    "paid_by_member_id": members["Alice"],
+                    "title": "Hacked",
+                    "amount": 10.0,
+                },
+            ).status_code,
+            403,
+        )
+
+        # Owner connects via WS; Bob edits the broadcasted expense to ₹200 split between Alice & Bob only
         with self.client.websocket_connect(
-            f"/ws/rooms/REC606?player=Alice&owner_token={owner_token}"
+            f"/ws/rooms/EDIT77?player=Alice&owner_token={owner_token}"
         ) as ws:
             ws.receive_json()  # connected
             ws.receive_json()  # presence_changed
 
-            post_res = self.client.post(
-                "/api/rooms/REC606/recurring-bills/post",
-                headers={"X-Owner-Token": owner_token},
-                json={"tx_date": "2026-12-01", "posted_by": "Alice"},
+            edit_res = self.client.put(
+                f"/api/rooms/EDIT77/transactions/{tx_id}",
+                headers={"X-Device-Id": "dev-bob"},
+                json={
+                    "paid_by_member_id": members["Alice"],
+                    "title": "Milk & Bread",
+                    "amount": 200.0,
+                    "tx_date": "2026-12-15",
+                    "category": "Food",
+                    "split_member_ids": [members["Alice"], members["Bob"]],
+                },
             )
-            self.assertEqual(post_res.status_code, 201)
-            self.assertEqual(len(post_res.json()["transactions"]), 2)
-            snap = post_res.json()["snapshot"]
-            self.assertEqual(snap["summary"]["total_expense"], 16000.0)
-            self.assertTrue(all(b["last_posted_at"] for b in snap["recurring_bills"]))
+            self.assertEqual(edit_res.status_code, 200)
+            updated_tx = edit_res.json()["transaction"]
+            self.assertEqual(updated_tx["title"], "Milk & Bread")
+            self.assertEqual(updated_tx["amount"], 200.0)
+            self.assertEqual(updated_tx["paid_by_name"], "Alice")
 
+            snap = edit_res.json()["snapshot"]
+            self.assertEqual(snap["summary"]["total_expense"], 200.0)
             bal = {b["name"]: b["net_cents"] for b in snap["balances"]}
-            # Alice paid 15000, share 5000 + 500 = 5500 -> +9500
-            self.assertEqual(bal["Alice"], 950000)
-            # Bob paid 1000, share 5000 + 500 = 5500 -> -4500
-            self.assertEqual(bal["Bob"], -450000)
-            # Carol paid 0, share 5000 -> -5000
-            self.assertEqual(bal["Carol"], -500000)
+            self.assertEqual(bal["Alice"], 10000)
+            self.assertEqual(bal["Bob"], -10000)
+            self.assertEqual(bal["Carol"], 0)
 
             ws_msg = ws.receive_json()
-            self.assertEqual(ws_msg["event"], "recurring_bills_posted")
-            self.assertEqual(ws_msg["payload"]["count"], 2)
+            self.assertEqual(ws_msg["event"], "tx_updated")
+            self.assertEqual(ws_msg["payload"]["transaction"]["title"], "Milk & Bread")
 
-        # Non-owner cannot delete a recurring bill; owner can
+        # Settlement created by owner cannot be edited by non-owner
+        settle_res = self.client.post(
+            "/api/rooms/EDIT77/transactions",
+            headers={"X-Owner-Token": owner_token},
+            json={
+                "paid_by_member_id": members["Bob"],
+                "title": "Settle up",
+                "amount": 100.0,
+                "tx_date": "2026-12-16",
+                "tx_type": "settlement",
+                "split_member_ids": [members["Alice"]],
+            },
+        )
+        self.assertEqual(settle_res.status_code, 201)
+        settle_id = settle_res.json()["transaction"]["id"]
+
         self.assertEqual(
-            self.client.delete(f"/api/rooms/REC606/recurring-bills/{b1_id}").status_code,
+            self.client.put(
+                f"/api/rooms/EDIT77/transactions/{settle_id}",
+                headers={"X-Device-Id": "dev-bob"},
+                json={
+                    "paid_by_member_id": members["Bob"],
+                    "title": "Settle up",
+                    "amount": 50.0,
+                },
+            ).status_code,
             403,
         )
-        del_res = self.client.delete(
-            f"/api/rooms/REC606/recurring-bills/{b2_id}",
-            headers={"X-Owner-Token": owner_token},
-        )
-        self.assertEqual(del_res.status_code, 200)
-        self.assertEqual(len(del_res.json()["snapshot"]["recurring_bills"]), 1)
 
 
 if __name__ == "__main__":

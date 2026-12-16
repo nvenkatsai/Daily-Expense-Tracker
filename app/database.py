@@ -590,35 +590,9 @@ def init_db() -> None:
                     REFERENCES members(id) ON DELETE CASCADE
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
             """,
-            """
-            CREATE TABLE IF NOT EXISTS recurring_bills (
-                id INT AUTO_INCREMENT PRIMARY KEY,
-                room_code VARCHAR(16) NOT NULL,
-                paid_by_member_id INT NOT NULL,
-                title VARCHAR(120) NOT NULL,
-                category VARCHAR(40) NOT NULL DEFAULT 'Utilities',
-                amount_cents BIGINT NOT NULL,
-                split_member_ids VARCHAR(1000) NOT NULL DEFAULT '[]',
-                created_by_name VARCHAR(40) NOT NULL DEFAULT '',
-                created_at VARCHAR(40) NOT NULL,
-                last_posted_at VARCHAR(40) NOT NULL DEFAULT '',
-                INDEX idx_recurring_room (room_code, id),
-                CONSTRAINT fk_recurring_room FOREIGN KEY (room_code)
-                    REFERENCES rooms(code) ON DELETE CASCADE,
-                CONSTRAINT fk_recurring_payer FOREIGN KEY (paid_by_member_id)
-                    REFERENCES members(id) ON DELETE CASCADE
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-            """,
         ]
 
-        expected_tables = (
-            "rooms",
-            "room_access",
-            "members",
-            "transactions",
-            "transaction_splits",
-            "recurring_bills",
-        )
+        expected_tables = ("rooms", "room_access", "members", "transactions", "transaction_splits")
 
         def _apply_mysql_schema() -> None:
             with get_conn() as session:
@@ -751,24 +725,10 @@ def init_db() -> None:
                 UNIQUE(transaction_id, member_id)
             );
 
-            CREATE TABLE IF NOT EXISTS recurring_bills (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                room_code TEXT NOT NULL REFERENCES rooms(code) ON DELETE CASCADE,
-                paid_by_member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
-                title TEXT NOT NULL,
-                category TEXT NOT NULL DEFAULT 'Utilities',
-                amount_cents INTEGER NOT NULL CHECK(amount_cents > 0),
-                split_member_ids TEXT NOT NULL DEFAULT '[]',
-                created_by_name TEXT NOT NULL DEFAULT '',
-                created_at TEXT NOT NULL,
-                last_posted_at TEXT NOT NULL DEFAULT ''
-            );
-
             CREATE INDEX IF NOT EXISTS idx_members_room ON members(room_code);
             CREATE INDEX IF NOT EXISTS idx_tx_room_date ON transactions(room_code, tx_date DESC, id DESC);
             CREATE INDEX IF NOT EXISTS idx_splits_tx ON transaction_splits(transaction_id);
             CREATE INDEX IF NOT EXISTS idx_access_room ON room_access(room_code, status);
-            CREATE INDEX IF NOT EXISTS idx_recurring_room ON recurring_bills(room_code, id);
             """
         )
         sqlite_cols = {
@@ -1571,6 +1531,80 @@ def list_transactions(
         return result
 
 
+def update_transaction(
+    room_code: str,
+    tx_id: int,
+    paid_by_member_id: int,
+    title: str,
+    amount_cents: int,
+    tx_date: str,
+    category: str = "General",
+    notes: str = "",
+    split_member_ids: list[int] | None = None,
+) -> dict[str, Any]:
+    """Update an existing transaction and recompute its equal splits."""
+    code = room_code.strip().upper()
+    clean_title = title.strip()[:120]
+    if not clean_title:
+        raise ValueError("Transaction title cannot be empty.")
+    if amount_cents <= 0:
+        raise ValueError("Amount must be greater than zero.")
+
+    clean_category = (category or "General").strip()[:40] or "General"
+    clean_date = tx_date.strip()
+    clean_notes = notes.strip()[:300]
+
+    with get_conn() as conn:
+        existing_row = conn.execute(
+            "SELECT id, tx_type FROM transactions WHERE id = ? AND room_code = ?",
+            (tx_id, code),
+        ).fetchone()
+        if not existing_row:
+            raise LookupError("Transaction not found in this room.")
+
+        members_rows = conn.execute(
+            "SELECT id, name, color FROM members WHERE room_code = ? AND is_active = 1 ORDER BY id ASC",
+            (code,),
+        ).fetchall()
+        member_map = {int(r["id"]): dict(r) for r in members_rows}
+        if paid_by_member_id not in member_map:
+            raise ValueError("Payer is not an active member of this room.")
+
+        target_ids = split_member_ids if split_member_ids else list(member_map.keys())
+        dedup_ids = list(dict.fromkeys(int(mid) for mid in target_ids))
+        for mid in dedup_ids:
+            if mid not in member_map:
+                raise ValueError(f"Split member {mid} is not an active member of this room.")
+        validated_splits = split_amount_equally(amount_cents, dedup_ids)
+
+        conn.execute(
+            """
+            UPDATE transactions
+            SET paid_by_member_id = ?, title = ?, category = ?, amount_cents = ?, tx_date = ?, notes = ?
+            WHERE id = ? AND room_code = ?
+            """,
+            (
+                paid_by_member_id,
+                clean_title,
+                clean_category,
+                amount_cents,
+                clean_date,
+                clean_notes,
+                tx_id,
+                code,
+            ),
+        )
+        conn.execute("DELETE FROM transaction_splits WHERE transaction_id = ?", (tx_id,))
+        conn.executemany(
+            "INSERT INTO transaction_splits (transaction_id, member_id, share_cents) VALUES (?, ?, ?)",
+            [(tx_id, mid, share) for mid, share in validated_splits],
+        )
+
+    updated = get_transaction(code, tx_id)
+    assert updated is not None
+    return updated
+
+
 def delete_transaction(room_code: str, tx_id: int) -> dict[str, Any]:
     """Delete a transaction from a room."""
     code = room_code.strip().upper()
@@ -1580,191 +1614,3 @@ def delete_transaction(room_code: str, tx_id: int) -> dict[str, Any]:
     with get_conn() as conn:
         conn.execute("DELETE FROM transactions WHERE id = ? AND room_code = ?", (tx_id, code))
     return existing
-
-
-def _parse_split_ids_json(raw: Any) -> list[int]:
-    if not raw:
-        return []
-    try:
-        parsed = json.loads(str(raw))
-        if isinstance(parsed, list):
-            return [int(x) for x in parsed if isinstance(x, (int, str)) and str(x).isdigit()]
-    except (ValueError, TypeError):
-        pass
-    return []
-
-
-def list_recurring_bills(room_code: str) -> list[dict[str, Any]]:
-    """List saved recurring bill templates for a room."""
-    code = room_code.strip().upper()
-    with get_conn() as conn:
-        rows = conn.execute(
-            """
-            SELECT rb.id, rb.room_code, rb.paid_by_member_id, m.name AS paid_by_name,
-                   m.color AS paid_by_color, rb.title, rb.category, rb.amount_cents,
-                   rb.split_member_ids, rb.created_by_name, rb.created_at, rb.last_posted_at
-            FROM recurring_bills rb
-            JOIN members m ON m.id = rb.paid_by_member_id
-            WHERE rb.room_code = ? AND m.is_active = 1
-            ORDER BY rb.id ASC
-            """,
-            (code,),
-        ).fetchall()
-        return [
-            {
-                "id": int(r["id"]),
-                "room_code": r["room_code"],
-                "paid_by_member_id": int(r["paid_by_member_id"]),
-                "paid_by_name": r["paid_by_name"],
-                "paid_by_color": r["paid_by_color"],
-                "title": r["title"],
-                "category": r["category"],
-                "amount_cents": int(r["amount_cents"]),
-                "amount": round(int(r["amount_cents"]) / 100, 2),
-                "split_member_ids": _parse_split_ids_json(r["split_member_ids"]),
-                "created_by_name": r["created_by_name"],
-                "created_at": r["created_at"],
-                "last_posted_at": r["last_posted_at"] or "",
-            }
-            for r in rows
-        ]
-
-
-def create_recurring_bill(
-    room_code: str,
-    paid_by_member_id: int,
-    title: str,
-    amount_cents: int,
-    category: str = "Utilities",
-    split_member_ids: list[int] | None = None,
-    created_by_name: str = "",
-) -> dict[str, Any]:
-    """Save a reusable monthly/recurring flat bill template."""
-    code = room_code.strip().upper()
-    clean_title = title.strip()[:120]
-    if not clean_title:
-        raise ValueError("Recurring bill title cannot be empty.")
-    if amount_cents <= 0:
-        raise ValueError("Amount must be greater than zero.")
-    clean_category = (category or "Utilities").strip()[:40] or "Utilities"
-    clean_creator = created_by_name.strip()[:40]
-    now = utc_now_iso()
-
-    with get_conn() as conn:
-        room = conn.execute("SELECT 1 FROM rooms WHERE code = ?", (code,)).fetchone()
-        if not room:
-            raise LookupError(f"Room '{code}' not found.")
-
-        active_rows = conn.execute(
-            "SELECT id, name, color FROM members WHERE room_code = ? AND is_active = 1",
-            (code,),
-        ).fetchall()
-        active_map = {int(r["id"]): dict(r) for r in active_rows}
-        if paid_by_member_id not in active_map:
-            raise ValueError("Payer is not an active member of this room.")
-
-        dedup_splits: list[int] = []
-        if split_member_ids:
-            dedup_splits = list(dict.fromkeys(int(mid) for mid in split_member_ids))
-            for mid in dedup_splits:
-                if mid not in active_map:
-                    raise ValueError(f"Split member {mid} is not an active member of this room.")
-
-        cur = conn.execute(
-            """
-            INSERT INTO recurring_bills (
-                room_code, paid_by_member_id, title, category, amount_cents,
-                split_member_ids, created_by_name, created_at, last_posted_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '')
-            """,
-            (
-                code,
-                paid_by_member_id,
-                clean_title,
-                clean_category,
-                amount_cents,
-                json.dumps(dedup_splits),
-                clean_creator,
-                now,
-            ),
-        )
-        bill_id = int(cur.lastrowid)
-        payer = active_map[paid_by_member_id]
-        return {
-            "id": bill_id,
-            "room_code": code,
-            "paid_by_member_id": paid_by_member_id,
-            "paid_by_name": payer["name"],
-            "paid_by_color": payer["color"],
-            "title": clean_title,
-            "category": clean_category,
-            "amount_cents": amount_cents,
-            "amount": round(amount_cents / 100, 2),
-            "split_member_ids": dedup_splits,
-            "created_by_name": clean_creator,
-            "created_at": now,
-            "last_posted_at": "",
-        }
-
-
-def delete_recurring_bill(room_code: str, bill_id: int) -> dict[str, Any]:
-    """Delete a saved recurring bill template."""
-    code = room_code.strip().upper()
-    with get_conn() as conn:
-        row = conn.execute(
-            "SELECT id, room_code, title, category, amount_cents FROM recurring_bills WHERE id = ? AND room_code = ?",
-            (bill_id, code),
-        ).fetchone()
-        if not row:
-            raise LookupError("Recurring bill not found in this room.")
-        conn.execute("DELETE FROM recurring_bills WHERE id = ? AND room_code = ?", (bill_id, code))
-        return dict(row)
-
-
-def post_recurring_bills(
-    room_code: str,
-    tx_date: str,
-    bill_ids: list[int] | None = None,
-    posted_by: str = "",
-) -> list[dict[str, Any]]:
-    """Log one or all saved recurring flat bills as transactions for tx_date."""
-    code = room_code.strip().upper()
-    bills = list_recurring_bills(code)
-    if bill_ids is not None:
-        target_ids = {int(b) for b in bill_ids}
-        bills = [b for b in bills if int(b["id"]) in target_ids]
-    if not bills:
-        raise LookupError("No matching recurring bills to post.")
-
-    active_members = list_members(code)
-    active_ids = {int(m["id"]) for m in active_members}
-    if not active_ids:
-        raise ValueError("Room has no active members.")
-
-    created_txs: list[dict[str, Any]] = []
-    now = utc_now_iso()
-    for bill in bills:
-        valid_splits = [mid for mid in bill["split_member_ids"] if mid in active_ids]
-        tx = create_transaction(
-            room_code=code,
-            paid_by_member_id=int(bill["paid_by_member_id"]),
-            title=str(bill["title"]),
-            amount_cents=int(bill["amount_cents"]),
-            tx_date=tx_date,
-            category=str(bill["category"]),
-            tx_type="expense",
-            notes="Recurring flat bill",
-            created_by_name=posted_by or str(bill["created_by_name"]),
-            split_member_ids=valid_splits or None,
-            room_verified=True,
-        )
-        created_txs.append(tx)
-
-    posted_ids = [int(b["id"]) for b in bills]
-    placeholders = ",".join("?" for _ in posted_ids)
-    with get_conn() as conn:
-        conn.execute(
-            f"UPDATE recurring_bills SET last_posted_at = ? WHERE room_code = ? AND id IN ({placeholders})",
-            [now, code, *posted_ids],
-        )
-    return created_txs

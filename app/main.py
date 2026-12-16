@@ -83,19 +83,14 @@ class UpdateNotepadRequest(BaseModel):
     updated_by: str = Field(default="", max_length=40)
 
 
-class CreateRecurringBillRequest(BaseModel):
+class UpdateTransactionRequest(BaseModel):
     paid_by_member_id: int
     title: str = Field(..., min_length=1, max_length=120)
     amount: float = Field(..., gt=0)
-    category: str = Field(default="Utilities", max_length=40)
-    split_member_ids: list[int] | None = None
-    created_by_name: str = Field(default="", max_length=40)
-
-
-class PostRecurringBillsRequest(BaseModel):
-    bill_ids: list[int] | None = None
     tx_date: str | None = None
-    posted_by: str = Field(default="", max_length=40)
+    category: str = Field(default="General", max_length=40)
+    notes: str = Field(default="", max_length=300)
+    split_member_ids: list[int] | None = None
 
 
 class RoomConnectionManager:
@@ -840,11 +835,12 @@ async def delete_transaction_endpoint(
     return {"deleted": deleted, "snapshot": snap}
 
 
-@app.post("/api/rooms/{code}/recurring-bills", status_code=201)
-async def create_recurring_bill_endpoint(
-    code: str, req: CreateRecurringBillRequest, request: Request
+@app.put("/api/rooms/{code}/transactions/{tx_id}")
+async def update_transaction_endpoint(
+    code: str, tx_id: int, req: UpdateTransactionRequest, request: Request
 ) -> Any:
-    """Save a recurring monthly flat bill template."""
+    """Update an existing transaction and broadcast the updated ledger to the room."""
+    tx_date = (req.tx_date or "").strip() or date.today().isoformat()
     try:
         amount_cents = to_cents(req.amount)
     except ValueError as exc:
@@ -856,14 +852,24 @@ async def create_recurring_bill_endpoint(
         room, is_owner, denied = _check_room_access(code, request)
         if denied is not None:
             return None, None, denied
-        bill = database.create_recurring_bill(
+        existing = database.get_transaction(code, tx_id)
+        if not existing:
+            raise LookupError("Transaction not found in this room.")
+        if existing.get("tx_type") == "settlement" and not is_owner:
+            raise HTTPException(
+                status_code=403,
+                detail="Only the flat owner who created this room can edit settlements.",
+            )
+        updated = database.update_transaction(
             room_code=code,
+            tx_id=tx_id,
             paid_by_member_id=req.paid_by_member_id,
             title=req.title,
             amount_cents=amount_cents,
+            tx_date=tx_date,
             category=req.category,
+            notes=req.notes,
             split_member_ids=req.split_member_ids,
-            created_by_name=req.created_by_name,
         )
         snap = (
             None
@@ -875,10 +881,10 @@ async def create_recurring_bill_endpoint(
                 room=room,
             )
         )
-        return bill, snap, None
+        return updated, snap, None
 
     try:
-        bill, snap, denied = await asyncio.to_thread(_run_with_schema_retry, _work)
+        updated, snap, denied = await asyncio.to_thread(_run_with_schema_retry, _work)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
@@ -886,100 +892,18 @@ async def create_recurring_bill_endpoint(
 
     if denied is not None:
         return denied
-    assert bill is not None
+    assert updated is not None
 
     if snap is not None and manager.has_connections(code):
         await manager.broadcast_room_update(
             code,
-            "recurring_updated",
-            {"bill": bill},
+            "tx_updated",
+            {"transaction": updated},
             snapshot=_broadcast_view_of_snapshot(snap),
         )
     if snap is None:
-        return {"bill": bill}
-    return {"bill": bill, "snapshot": snap}
-
-
-@app.delete("/api/rooms/{code}/recurring-bills/{bill_id}")
-async def delete_recurring_bill_endpoint(
-    code: str, bill_id: int, request: Request
-) -> dict[str, Any]:
-    """Delete a saved recurring flat bill template (admin only)."""
-    lite = request.headers.get("X-Lite-Response") == "1" and not manager.has_connections(code)
-
-    def _work() -> tuple[dict[str, Any], dict[str, Any] | None]:
-        _require_owner(code, request)
-        deleted = database.delete_recurring_bill(code, bill_id)
-        snap = (
-            None
-            if lite
-            else settlement.build_room_snapshot(
-                code, online_members=manager.online_players(code), is_owner=True
-            )
-        )
-        return deleted, snap
-
-    try:
-        deleted, snap = await asyncio.to_thread(_run_with_schema_retry, _work)
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-    if snap is not None and manager.has_connections(code):
-        await manager.broadcast_room_update(
-            code,
-            "recurring_updated",
-            {"deleted": deleted},
-            snapshot=_broadcast_view_of_snapshot(snap),
-        )
-    if snap is None:
-        return {"deleted": deleted}
-    return {"deleted": deleted, "snapshot": snap}
-
-
-@app.post("/api/rooms/{code}/recurring-bills/post", status_code=201)
-async def post_recurring_bills_endpoint(
-    code: str, req: PostRecurringBillsRequest, request: Request
-) -> Any:
-    """Post one or all saved recurring flat bills as expenses in one click."""
-    tx_date = (req.tx_date or "").strip() or date.today().isoformat()
-
-    def _work() -> tuple[list[dict[str, Any]] | None, dict[str, Any] | None, JSONResponse | None]:
-        room, is_owner, denied = _check_room_access(code, request)
-        if denied is not None:
-            return None, None, denied
-        posted = database.post_recurring_bills(
-            room_code=code,
-            tx_date=tx_date,
-            bill_ids=req.bill_ids,
-            posted_by=req.posted_by,
-        )
-        snap = settlement.build_room_snapshot(
-            code,
-            online_members=manager.online_players(code),
-            is_owner=is_owner,
-            room=room,
-        )
-        return posted, snap, None
-
-    try:
-        posted, snap, denied = await asyncio.to_thread(_run_with_schema_retry, _work)
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    if denied is not None:
-        return denied
-    assert posted is not None and snap is not None
-
-    if manager.has_connections(code):
-        await manager.broadcast_room_update(
-            code,
-            "recurring_bills_posted",
-            {"count": len(posted), "posted_by": req.posted_by},
-            snapshot=_broadcast_view_of_snapshot(snap),
-        )
-    return {"transactions": posted, "snapshot": snap}
+        return {"transaction": updated}
+    return {"transaction": updated, "snapshot": snap}
 
 
 @app.get("/api/rooms/{code}/export.csv")

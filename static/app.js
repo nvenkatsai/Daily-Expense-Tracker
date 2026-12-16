@@ -20,9 +20,9 @@
     notepadDirty: false,
     notepadSaving: false,
     selectedCategory: "General",
-    splitMode: "equal",
     splitMemberIds: null,
-    customSplits: {},
+    editingTxId: null,
+    editSplitMemberIds: null,
     ws: null,
     wsReconnectTimer: null,
     wsFailures: 0,
@@ -790,9 +790,9 @@
     state.isOwner = Boolean(snap.room.is_owner);
     state.notepadDirty = false;
     state.notepadSaving = false;
-    state.splitMode = "equal";
     state.splitMemberIds = null;
-    state.customSplits = {};
+    state.editingTxId = null;
+    state.editSplitMemberIds = null;
     state.filters = { month: "", date_from: "", date_to: "", member_id: "", category: "" };
     if ($("filterMonth")) $("filterMonth").value = "";
     $("filterFrom").value = "";
@@ -800,7 +800,7 @@
     $("filterMember").value = "";
     $("filterCategory").value = "";
     if ($("txPaidBy")) $("txPaidBy").value = "";
-    if ($("recBillPaidBy")) $("recBillPaidBy").value = "";
+    if ($("editTxModal")) $("editTxModal").classList.add("hidden");
 
     localStorage.setItem("squadroom_last_room", state.roomCode);
 
@@ -1104,6 +1104,12 @@
       const msg = `${tx.paid_by_name} added ${formatMoney(tx.amount, currency)} • ${tx.title}`;
       pushActivity(msg);
       showToast(msg, "success");
+    } else if (event === "tx_updated" && payload.transaction) {
+      const tx = payload.transaction;
+      if (consumeLocalEvent(`tx_updated:${tx.id}:${tx.amount_cents}:${tx.title}`)) {
+        return;
+      }
+      showToast(`Updated ${tx.title} (${formatMoney(tx.amount, currency)})`, "info");
     } else if (event === "tx_deleted" && payload.transaction) {
       const tx = payload.transaction;
       const msg = `Removed "${tx.title}" (${formatMoney(tx.amount, currency)})`;
@@ -1126,12 +1132,6 @@
       }
       const who = note.notepad_updated_by || "A roommate";
       showToast(`${who} updated the room notepad.`, "info");
-    } else if (event === "recurring_bills_posted" && payload.count) {
-      if (consumeLocalEvent(`recurring_posted:${payload.count}:${payload.posted_by || ""}`)) {
-        return;
-      }
-      const who = payload.posted_by || "A roommate";
-      showToast(`${who} posted ${payload.count} recurring bill(s)!`, "success");
     } else if (event === "presence_changed" && payload.player) {
       if (payload.status === "joined") {
         pushActivity(`${payload.player} is now online in the room.`);
@@ -1210,20 +1210,6 @@
       if (me) paidBySelect.value = String(me.id);
     }
 
-    const recPaidBySelect = $("recBillPaidBy");
-    if (recPaidBySelect) {
-      const prevRecPaidBy = recPaidBySelect.value;
-      recPaidBySelect.innerHTML = members
-        .map((m) => `<option value="${m.id}">${escapeHtml(m.name)}</option>`)
-        .join("");
-      if (prevRecPaidBy && members.some((m) => String(m.id) === String(prevRecPaidBy))) {
-        recPaidBySelect.value = prevRecPaidBy;
-      } else {
-        const me = members.find((m) => m.name === state.activePlayer);
-        if (me) recPaidBySelect.value = String(me.id);
-      }
-    }
-
     const filterMemberSelect = $("filterMember");
     const prevFilterMember = filterMemberSelect.value;
     filterMemberSelect.innerHTML =
@@ -1237,11 +1223,8 @@
     // Settlements
     renderSettlements(settlements, currency);
 
-    // Split Selector / Custom Splits
+    // Equal Split Member Selector
     renderSplitControls(members, currency);
-
-    // Recurring Flat Bills
-    renderRecurringBills(snap.recurring_bills || [], currency);
 
     // Shared Room Notepad
     renderRoomNotepad(room);
@@ -1281,10 +1264,10 @@
     renderDailyReport(daily_report, currency);
   }
 
-  function getSelectedSplitMemberIds(members) {
+  function getSelectedSplitMemberIds(members, selectedSetOverride = state.splitMemberIds) {
     const activeIds = (members || []).map((m) => Number(m.id));
-    if (!state.splitMemberIds) return activeIds;
-    const filtered = activeIds.filter((id) => state.splitMemberIds.has(id));
+    if (!selectedSetOverride) return activeIds;
+    const filtered = activeIds.filter((id) => selectedSetOverride.has(id));
     return filtered.length ? filtered : activeIds;
   }
 
@@ -1292,76 +1275,31 @@
     const members = state.snapshot?.members || [];
     const currency = state.snapshot?.room?.currency || "₹";
     const summaryEl = $("splitSummaryText");
-    const remainingEl = $("splitCustomRemaining");
     const totalAmt = parseFloat($("txAmount")?.value || "0") || 0;
     const totalCents = totalAmt > 0 ? toCents(totalAmt) : 0;
-
-    if (state.splitMode === "equal") {
-      const selectedIds = getSelectedSplitMemberIds(members);
-      if (summaryEl) {
-        if (!members.length) {
-          summaryEl.textContent = "No members";
-        } else if (totalCents > 0) {
-          const perPerson = (totalCents / selectedIds.length) / 100;
-          summaryEl.textContent = `${selectedIds.length} of ${members.length} • ${formatMoney(perPerson, currency)} each`;
-        } else if (selectedIds.length === members.length) {
-          summaryEl.textContent = `All ${members.length} equal`;
-        } else {
-          summaryEl.textContent = `${selectedIds.length} of ${members.length} selected`;
-        }
-      }
-      return;
-    }
-
-    let customCents = 0;
-    for (const m of members) {
-      const val = parseFloat(state.customSplits[Number(m.id)] || "0") || 0;
-      if (val > 0) customCents += Math.round(val * 100);
-    }
+    const selectedIds = getSelectedSplitMemberIds(members);
     if (summaryEl) {
-      summaryEl.textContent = `Custom (${formatMoney(customCents / 100, currency)})`;
-    }
-    if (remainingEl) {
-      if (totalCents <= 0) {
-        remainingEl.textContent = `Total entered: ${formatMoney(customCents / 100, currency)}`;
-        remainingEl.className = "muted-text";
+      if (!members.length) {
+        summaryEl.textContent = "No members";
+      } else if (totalCents > 0) {
+        const perPerson = (totalCents / selectedIds.length) / 100;
+        summaryEl.textContent = `${selectedIds.length} of ${members.length} • ${formatMoney(perPerson, currency)} each`;
+      } else if (selectedIds.length === members.length) {
+        summaryEl.textContent = `All ${members.length} equal`;
       } else {
-        const diff = totalCents - customCents;
-        if (diff === 0) {
-          remainingEl.textContent = "Matched total ✓";
-          remainingEl.className = "split-status-ok";
-        } else if (diff > 0) {
-          remainingEl.textContent = `Remaining: ${formatMoney(diff / 100, currency)}`;
-          remainingEl.className = "split-status-bad";
-        } else {
-          remainingEl.textContent = `Over by: ${formatMoney(Math.abs(diff) / 100, currency)}`;
-          remainingEl.className = "split-status-bad";
-        }
+        summaryEl.textContent = `${selectedIds.length} of ${members.length} selected`;
       }
     }
   }
 
   function renderSplitControls(members, currency) {
     const chipsEl = $("splitMemberChips");
-    const customEl = $("splitCustomInputs");
-    const equalPanel = $("splitEqualPanel");
-    const customPanel = $("splitCustomPanel");
-    const equalBtn = $("splitModeEqualBtn");
-    const customBtn = $("splitModeCustomBtn");
-    if (!chipsEl || !customEl) return;
+    if (!chipsEl) return;
 
     const validSet = new Set((members || []).map((m) => Number(m.id)));
     if (state.splitMemberIds) {
       const next = new Set([...state.splitMemberIds].filter((id) => validSet.has(id)));
       state.splitMemberIds = next.size ? next : null;
-    }
-
-    if (equalBtn && customBtn && equalPanel && customPanel) {
-      const isCustom = state.splitMode === "custom";
-      equalBtn.classList.toggle("active", !isCustom);
-      customBtn.classList.toggle("active", isCustom);
-      equalPanel.classList.toggle("hidden", isCustom);
-      customPanel.classList.toggle("hidden", !isCustom);
     }
 
     const selectedSet = new Set(getSelectedSplitMemberIds(members));
@@ -1394,113 +1332,103 @@
       });
     });
 
-    customEl.innerHTML = (members || [])
-      .map((m) => {
-        const mid = Number(m.id);
-        const val = state.customSplits[mid] !== undefined ? state.customSplits[mid] : "";
-        return `<div class="split-custom-row">
-          <span class="split-custom-name">${escapeHtml(m.name)}</span>
-          <input
-            type="number"
-            step="0.01"
-            min="0"
-            placeholder="0.00"
-            class="split-custom-input"
-            data-member-id="${mid}"
-            value="${escapeHtml(val)}"
-          />
-        </div>`;
-      })
-      .join("");
-
-    customEl.querySelectorAll(".split-custom-input").forEach((inp) => {
-      inp.addEventListener("input", () => {
-        const mid = Number(inp.dataset.memberId);
-        state.customSplits[mid] = inp.value;
-        updateSplitPreview();
-      });
-    });
-
     updateSplitPreview();
   }
 
-  function renderRecurringBills(bills, currency) {
-    const listEl = $("recurringBillsList");
-    const postAllBtn = $("postAllRecurringBtn");
-    if (!listEl) return;
-    const list = bills || [];
-    if (postAllBtn) {
-      postAllBtn.classList.toggle("hidden", !list.length);
-    }
-    if (!list.length) {
-      listEl.innerHTML = `<p class="muted-text">No recurring bills saved yet (e.g. Rent, Wi-Fi, Maid, Electricity).</p>`;
-      return;
+  function renderEditSplitControls() {
+    const members = state.snapshot?.members || [];
+    const currency = state.snapshot?.room?.currency || "₹";
+    const chipsEl = $("editSplitMemberChips");
+    const summaryEl = $("editSplitSummary");
+    if (!chipsEl) return;
+
+    const selectedIds = getSelectedSplitMemberIds(members, state.editSplitMemberIds);
+    const selectedSet = new Set(selectedIds);
+
+    if (summaryEl) {
+      const totalAmt = parseFloat($("editTxAmount")?.value || "0") || 0;
+      if (totalAmt > 0 && selectedIds.length) {
+        const perPerson = (toCents(totalAmt) / selectedIds.length) / 100;
+        summaryEl.textContent = `${selectedIds.length} of ${members.length} • ${formatMoney(perPerson, currency)} each`;
+      } else if (selectedIds.length === members.length) {
+        summaryEl.textContent = `All ${members.length} equal`;
+      } else {
+        summaryEl.textContent = `${selectedIds.length} of ${members.length} selected`;
+      }
     }
 
-    listEl.innerHTML = list
-      .map((b) => {
-        const postedSub = b.last_posted_at
-          ? ` • Last posted ${String(b.last_posted_at).slice(0, 10)}`
-          : "";
-        return `
-          <div class="recurring-row">
-            <div class="recurring-info">
-              <div class="recurring-title">${escapeHtml(b.title)} • ${formatMoney(b.amount, currency)}</div>
-              <div class="recurring-sub">${escapeHtml(b.category)} • Paid by ${escapeHtml(b.paid_by_name)}${escapeHtml(postedSub)}</div>
-            </div>
-            <div class="recurring-actions">
-              <button type="button" class="btn btn-emerald btn-sm post-rec-btn" data-bill-id="${b.id}">Post</button>
-              ${state.isOwner ? `<button type="button" class="remove-member-btn del-rec-btn" data-bill-id="${b.id}" title="Delete recurring bill">&times;</button>` : ""}
-            </div>
-          </div>`;
+    chipsEl.innerHTML = members
+      .map((m) => {
+        const isSel = selectedSet.has(Number(m.id));
+        return `<button type="button" class="split-member-chip ${isSel ? "selected" : ""}" data-member-id="${m.id}">
+          <span class="chip-dot" style="background:${escapeHtml(m.color)}"></span>
+          <span>${escapeHtml(m.name)}</span>
+        </button>`;
       })
       .join("");
 
-    listEl.querySelectorAll(".post-rec-btn").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const billId = Number(btn.dataset.billId);
-        btn.disabled = true;
-        try {
-          markLocalEvent(`recurring_posted:1:${state.activePlayer || ""}`);
-          const res = await apiRequest(
-            `/api/rooms/${encodeURIComponent(state.roomCode)}/recurring-bills/post`,
-            {
-              method: "POST",
-              body: JSON.stringify({
-                bill_ids: [billId],
-                tx_date: todayIso(),
-                posted_by: state.activePlayer || "",
-              }),
-            }
-          );
-          if (res.snapshot) applyServerSnapshotWithFilters(res.snapshot);
-          showToast("Recurring bill posted!", "success");
-        } catch (err) {
-          if (!handleRoomAccessRevoked(err)) showToast(err.message, "error");
-        } finally {
-          btn.disabled = false;
+    chipsEl.querySelectorAll(".split-member-chip").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        const mid = Number(chip.dataset.memberId);
+        const cur = new Set(getSelectedSplitMemberIds(members, state.editSplitMemberIds));
+        if (cur.has(mid)) {
+          if (cur.size <= 1) {
+            showToast("At least 1 person must be in the split.", "error");
+            return;
+          }
+          cur.delete(mid);
+        } else {
+          cur.add(mid);
         }
+        state.editSplitMemberIds = cur.size === members.length ? null : cur;
+        renderEditSplitControls();
       });
     });
+  }
 
-    listEl.querySelectorAll(".del-rec-btn").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const billId = Number(btn.dataset.billId);
-        btn.disabled = true;
-        try {
-          const res = await apiRequest(
-            `/api/rooms/${encodeURIComponent(state.roomCode)}/recurring-bills/${billId}`,
-            { method: "DELETE" }
-          );
-          if (res.snapshot) applyServerSnapshotWithFilters(res.snapshot);
-          showToast("Recurring bill removed.", "info");
-        } catch (err) {
-          if (!handleRoomAccessRevoked(err)) showToast(err.message, "error");
-        } finally {
-          btn.disabled = false;
-        }
-      });
+  function openEditTxModal(txId) {
+    const modal = $("editTxModal");
+    if (!modal || !state.snapshot) return;
+    const tx = state.allTransactions.find((t) => Number(t.id) === Number(txId));
+    if (!tx || tx.tx_type === "settlement") return;
+
+    const members = state.snapshot.members || [];
+    state.editingTxId = Number(tx.id);
+
+    const paidByEl = $("editTxPaidBy");
+    if (paidByEl) {
+      paidByEl.innerHTML = members
+        .map((m) => `<option value="${m.id}">${escapeHtml(m.name)}</option>`)
+        .join("");
+      paidByEl.value = String(tx.paid_by_member_id);
+    }
+    if ($("editTxAmount")) $("editTxAmount").value = Number(tx.amount).toFixed(2);
+    if ($("editTxDate")) $("editTxDate").value = tx.tx_date || todayIso();
+    if ($("editTxTitle")) $("editTxTitle").value = tx.title || "";
+    if ($("editTxCategory")) $("editTxCategory").value = tx.category || "General";
+
+    const txSplitIds = (tx.splits || [])
+      .map((sp) => Number(sp.member_id))
+      .filter((id) => members.some((m) => Number(m.id) === id));
+    state.editSplitMemberIds =
+      txSplitIds.length && txSplitIds.length < members.length ? new Set(txSplitIds) : null;
+
+    renderEditSplitControls();
+    modal.classList.remove("hidden");
+    requestAnimationFrame(() => {
+      try {
+        $("editTxAmount")?.focus();
+      } catch {
+        // Ignore focus errors
+      }
     });
+  }
+
+  function closeEditTxModal() {
+    state.editingTxId = null;
+    state.editSplitMemberIds = null;
+    const modal = $("editTxModal");
+    if (modal) modal.classList.add("hidden");
   }
 
   function updateNotepadMeta(room, value) {
@@ -1884,8 +1812,21 @@
                   <div class="tx-splits-line">Split: ${escapeHtml(splitText)}</div>
                 </div>
                 <div class="tx-amount">${formatMoney(tx.amount, currency)}</div>
-                ${state.isOwner
-                ? `<button
+                <div class="tx-actions">
+                  ${!isSettle && Number(tx.id) > 0
+                    ? `<button
+                        type="button"
+                        class="tx-edit-btn"
+                        data-tx-id="${tx.id}"
+                        title="Edit entry"
+                        aria-label="Edit entry"
+                      >
+                        <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"></path><path d="M16.5 3.5a2.121 2.121 0 1 1 3 3L7 19l-4 1 1-4Z"></path></svg>
+                      </button>`
+                    : ""
+                  }
+                  ${state.isOwner
+                    ? `<button
                         type="button"
                         class="tx-delete-btn"
                         data-tx-id="${tx.id}"
@@ -1894,8 +1835,9 @@
                       >
                         <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path><path d="M10 11v6"></path><path d="M14 11v6"></path></svg>
                       </button>`
-                : ""
-              }
+                    : ""
+                  }
+                </div>
               </div>`;
           })
           .join("");
@@ -1916,6 +1858,12 @@
           </article>`;
       })
       .join("");
+
+    container.querySelectorAll(".tx-edit-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        openEditTxModal(Number(btn.dataset.txId));
+      });
+    });
 
     container.querySelectorAll(".tx-delete-btn").forEach((btn) => {
       btn.addEventListener("click", async () => {
@@ -2291,29 +2239,6 @@
       $("txAmount").addEventListener("input", updateSplitPreview);
     }
 
-    if ($("splitModeEqualBtn") && $("splitModeCustomBtn")) {
-      $("splitModeEqualBtn").addEventListener("click", () => {
-        state.splitMode = "equal";
-        renderSplitControls(state.snapshot?.members || [], state.snapshot?.room?.currency || "₹");
-      });
-      $("splitModeCustomBtn").addEventListener("click", () => {
-        state.splitMode = "custom";
-        const members = state.snapshot?.members || [];
-        const hasAny = members.some((m) => parseFloat(state.customSplits[Number(m.id)] || "0") > 0);
-        const amt = parseFloat($("txAmount")?.value || "0") || 0;
-        if (!hasAny && amt > 0 && members.length) {
-          const selected = getSelectedSplitMemberIds(members);
-          const equalCents = splitAmountEquallyCents(toCents(amt), selected);
-          const map = new Map(equalCents.map((x) => [x.member_id, x.share_cents]));
-          members.forEach((m) => {
-            const c = map.get(Number(m.id)) || 0;
-            state.customSplits[Number(m.id)] = c > 0 ? (c / 100).toFixed(2) : "0.00";
-          });
-        }
-        renderSplitControls(members, state.snapshot?.room?.currency || "₹");
-      });
-    }
-
     if ($("splitSelectAllBtn")) {
       $("splitSelectAllBtn").addEventListener("click", () => {
         state.splitMemberIds = null;
@@ -2321,102 +2246,108 @@
       });
     }
 
-    if ($("splitFillEvenBtn")) {
-      $("splitFillEvenBtn").addEventListener("click", () => {
-        const members = state.snapshot?.members || [];
-        const amt = parseFloat($("txAmount")?.value || "0") || 0;
-        if (amt <= 0 || !members.length) {
-          showToast("Enter the total amount first to split evenly.", "error");
-          return;
-        }
-        const selected = getSelectedSplitMemberIds(members);
-        const equalCents = splitAmountEquallyCents(toCents(amt), selected);
-        const map = new Map(equalCents.map((x) => [x.member_id, x.share_cents]));
-        members.forEach((m) => {
-          const c = map.get(Number(m.id)) || 0;
-          state.customSplits[Number(m.id)] = c > 0 ? (c / 100).toFixed(2) : "0.00";
-        });
-        renderSplitControls(members, state.snapshot?.room?.currency || "₹");
+    if ($("editSplitSelectAllBtn")) {
+      $("editSplitSelectAllBtn").addEventListener("click", () => {
+        state.editSplitMemberIds = null;
+        renderEditSplitControls();
       });
     }
 
-    document.querySelectorAll(".rec-preset-chip").forEach((chip) => {
-      chip.addEventListener("click", () => {
-        document.querySelectorAll(".rec-preset-chip").forEach((c) => c.classList.remove("active"));
-        chip.classList.add("active");
-        if ($("recBillTitle")) $("recBillTitle").value = chip.dataset.title || "";
-        if ($("recBillCategory") && chip.dataset.cat) {
-          $("recBillCategory").value = chip.dataset.cat;
-        }
-        $("recBillAmount")?.focus();
-      });
-    });
+    if ($("editTxAmount")) {
+      $("editTxAmount").addEventListener("input", renderEditSplitControls);
+    }
 
-    if ($("recurringBillForm")) {
-      $("recurringBillForm").addEventListener("submit", async (e) => {
+    if ($("closeEditTxBtn")) $("closeEditTxBtn").addEventListener("click", closeEditTxModal);
+    if ($("cancelEditTxBtn")) $("cancelEditTxBtn").addEventListener("click", closeEditTxModal);
+
+    if ($("editTxForm")) {
+      $("editTxForm").addEventListener("submit", async (e) => {
         e.preventDefault();
-        if (!state.roomCode) return;
-        const title = ($("recBillTitle")?.value || "").trim();
-        const amount = parseFloat($("recBillAmount")?.value || "0");
-        const category = $("recBillCategory")?.value || "Utilities";
-        const paid_by_member_id = Number($("recBillPaidBy")?.value);
-        if (!title || !amount || amount <= 0) {
-          showToast("Enter a bill name and valid amount.", "error");
+        if (!state.roomCode || !state.editingTxId) return;
+        const txId = state.editingTxId;
+        const amount = parseFloat($("editTxAmount")?.value || "0");
+        const title = ($("editTxTitle")?.value || "").trim() || "Flat Expense";
+        const tx_date = $("editTxDate")?.value || todayIso();
+        const paid_by_member_id = Number($("editTxPaidBy")?.value);
+        const category = $("editTxCategory")?.value || "General";
+
+        if (!amount || amount <= 0) {
+          showToast("Enter a valid amount greater than 0.", "error");
           return;
         }
-        const members = state.snapshot?.members || [];
-        const splitIds = getSelectedSplitMemberIds(members);
-        try {
-          const res = await apiRequest(
-            `/api/rooms/${encodeURIComponent(state.roomCode)}/recurring-bills`,
-            {
-              method: "POST",
-              body: JSON.stringify({
-                title,
-                amount,
-                category,
-                paid_by_member_id,
-                split_member_ids: splitIds.length === members.length ? null : splitIds,
-                created_by_name: state.activePlayer || "",
-              }),
-            }
-          );
-          if ($("recBillTitle")) $("recBillTitle").value = "";
-          if ($("recBillAmount")) $("recBillAmount").value = "";
-          document.querySelectorAll(".rec-preset-chip").forEach((c) => c.classList.remove("active"));
-          if (res.snapshot) applyServerSnapshotWithFilters(res.snapshot);
-          showToast(`Saved recurring bill: ${title}`, "success");
-        } catch (err) {
-          if (!handleRoomAccessRevoked(err)) showToast(err.message, "error");
-        }
-      });
-    }
 
-    if ($("postAllRecurringBtn")) {
-      $("postAllRecurringBtn").addEventListener("click", async () => {
-        if (!state.roomCode) return;
-        const btn = $("postAllRecurringBtn");
-        const bills = state.snapshot?.recurring_bills || [];
-        if (!bills.length) return;
-        btn.disabled = true;
+        const members = state.snapshot?.members || [];
+        const payer = members.find((m) => Number(m.id) === paid_by_member_id);
+        const amountCents = toCents(amount);
+        const selectedIds = getSelectedSplitMemberIds(members, state.editSplitMemberIds);
+        const splitCents = splitAmountEquallyCents(amountCents, selectedIds);
+        const memberLookup = new Map(members.map((m) => [Number(m.id), m]));
+
+        const payload = {
+          paid_by_member_id,
+          title,
+          amount,
+          tx_date,
+          category,
+          notes: "",
+          split_member_ids: selectedIds,
+        };
+
+        closeEditTxModal();
+        markLocalEvent(`tx_updated:${txId}:${amountCents}:${title}`);
         try {
-          markLocalEvent(`recurring_posted:${bills.length}:${state.activePlayer || ""}`);
-          const res = await apiRequest(
-            `/api/rooms/${encodeURIComponent(state.roomCode)}/recurring-bills/post`,
-            {
-              method: "POST",
-              body: JSON.stringify({
-                tx_date: todayIso(),
-                posted_by: state.activePlayer || "",
-              }),
+          await runOptimisticMutation(
+            (prevSnap, prevAllTxs) => {
+              const nextTxs = prevAllTxs.map((t) => {
+                if (Number(t.id) !== txId) return t;
+                return {
+                  ...t,
+                  paid_by_member_id,
+                  paid_by_name: payer?.name || t.paid_by_name,
+                  paid_by_color: payer?.color || t.paid_by_color,
+                  title,
+                  category,
+                  amount_cents: amountCents,
+                  amount: amountCents / 100,
+                  tx_date,
+                  splits: splitCents.map((sp) => {
+                    const m = memberLookup.get(sp.member_id);
+                    return {
+                      member_id: sp.member_id,
+                      member_name: m?.name || "",
+                      member_color: m?.color || "#f5a623",
+                      share_cents: sp.share_cents,
+                      share_amount: sp.share_cents / 100,
+                    };
+                  }),
+                };
+              });
+              return {
+                nextAllTxs: nextTxs,
+                nextSnap: rebuildLocalSnapshot(prevSnap, prevSnap.members || [], nextTxs, state.filters),
+              };
+            },
+            () =>
+              apiRequest(
+                `/api/rooms/${encodeURIComponent(state.roomCode)}/transactions/${txId}`,
+                {
+                  method: "PUT",
+                  headers: { "X-Lite-Response": "1" },
+                  body: JSON.stringify(payload),
+                }
+              ),
+            `Updated ${title}`,
+            (res, curSnap, curAllTxs) => {
+              if (!res.transaction) return null;
+              const nextTxs = curAllTxs.map((t) => (Number(t.id) === txId ? res.transaction : t));
+              return {
+                nextAllTxs: nextTxs,
+                nextSnap: rebuildLocalSnapshot(curSnap, curSnap.members || [], nextTxs, state.filters),
+              };
             }
           );
-          if (res.snapshot) applyServerSnapshotWithFilters(res.snapshot);
-          showToast(`Posted ${res.transactions?.length || bills.length} recurring bill(s)!`, "success");
         } catch (err) {
           if (!handleRoomAccessRevoked(err)) showToast(err.message, "error");
-        } finally {
-          btn.disabled = false;
         }
       });
     }
@@ -2437,6 +2368,8 @@
       const members = state.snapshot?.members || [];
       const payer = members.find((m) => Number(m.id) === paid_by_member_id);
       const amountCents = toCents(amount);
+      const selectedIds = getSelectedSplitMemberIds(members);
+      const splitCents = splitAmountEquallyCents(amountCents, selectedIds);
 
       const payload = {
         paid_by_member_id,
@@ -2447,40 +2380,8 @@
         tx_type: "expense",
         notes: "",
         created_by_name: state.activePlayer,
+        split_member_ids: selectedIds,
       };
-
-      let splitCents = [];
-      if (state.splitMode === "custom") {
-        const customPayload = {};
-        let sumCents = 0;
-        for (const m of members) {
-          const mid = Number(m.id);
-          const rawVal = parseFloat(state.customSplits[mid] || "0");
-          if (Number.isNaN(rawVal) || rawVal < 0) {
-            showToast("Custom split amounts cannot be negative.", "error");
-            return;
-          }
-          const cents = Math.round(rawVal * 100);
-          customPayload[mid] = cents / 100;
-          sumCents += cents;
-          if (cents > 0) {
-            splitCents.push({ member_id: mid, share_cents: cents });
-          }
-        }
-        if (!splitCents.length) {
-          showToast("At least one person must have a positive share.", "error");
-          return;
-        }
-        if (sumCents !== amountCents) {
-          showToast("Custom split shares must add up to the total amount.", "error");
-          return;
-        }
-        payload.custom_splits = customPayload;
-      } else {
-        const selectedIds = getSelectedSplitMemberIds(members);
-        payload.split_member_ids = selectedIds;
-        splitCents = splitAmountEquallyCents(amountCents, selectedIds);
-      }
 
       const memberLookup = new Map(members.map((m) => [Number(m.id), m]));
       const tempTxId = -Date.now();
@@ -2513,9 +2414,7 @@
       $("txAmount").value = "";
       if ($("txTitle")) $("txTitle").value = "";
       state.selectedCategory = "General";
-      state.splitMode = "equal";
       state.splitMemberIds = null;
-      state.customSplits = {};
       renderSplitControls(members, state.snapshot?.room?.currency || "₹");
       document.querySelectorAll(".preset-chip").forEach((c) => c.classList.remove("active"));
 

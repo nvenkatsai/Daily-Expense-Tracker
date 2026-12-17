@@ -15,7 +15,7 @@
       href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700;800&family=Space+Grotesk:wght@600;700;800&display=swap"
       rel="stylesheet" />
   </noscript>
-  <link rel="stylesheet" href="/static/styles.css?v=20261217b" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261217d" />
   <script>
     (() => {
       try {
@@ -302,6 +302,9 @@
             <button type="button" class="room-menu-item" data-room-view="budget" role="menuitem">
               <span>Monthly Budget</span>
             </button>
+            <button type="button" class="room-menu-item" data-room-view="personal" role="menuitem">
+              <span>Personal Entries (Out of Room)</span>
+            </button>
             <button type="button" class="room-menu-item" data-room-view="notepad" role="menuitem">
               <span>Room Notepad</span>
             </button>
@@ -329,7 +332,7 @@
       </div>
     </header>
 
-    <!-- 1st Entry Page: Only Log Daily Spend + Who Pays Whom -->
+    <!-- 1st Entry Page: Log Daily Spend + Who Pays Whom + Recent 5 Entries -->
     <main id="roomEntryPane" class="entry-two-col">
       <!-- Drop Expense Form -->
       <section class="card tactical-card">
@@ -388,16 +391,32 @@
         </form>
       </section>
 
-      <!-- Settlement Plan -->
-      <section class="card tactical-card">
-        <div class="card-header-row">
-          <div>
-            <span class="tag-pill tag-green">SETTLEMENT</span>
-            <h2>Who Pays Whom</h2>
+      <div class="entry-side-stack">
+        <!-- Settlement Plan -->
+        <section class="card tactical-card">
+          <div class="card-header-row">
+            <div>
+              <span class="tag-pill tag-green">SETTLEMENT</span>
+              <h2>Who Pays Whom</h2>
+            </div>
           </div>
-        </div>
-        <div id="settlementList" class="settlement-list"></div>
-      </section>
+          <div id="settlementList" class="settlement-list"></div>
+        </section>
+
+        <!-- Recent 5 Entries -->
+        <section class="card tactical-card" id="recentEntriesCard">
+          <div class="card-header-row">
+            <div>
+              <span class="tag-pill tag-amber">LATEST ACTIVITY</span>
+              <h2>Recent 5 Entries</h2>
+            </div>
+            <button type="button" id="viewAllReportBtn" class="btn btn-ghost btn-sm">
+              Full Report &rarr;
+            </button>
+          </div>
+          <div id="recentEntriesList" class="recent-entries-list tx-list"></div>
+        </section>
+      </div>
     </main>
 
     <!-- Menu Page: Daily Report & Filters -->
@@ -601,6 +620,96 @@
       </section>
     </section>
 
+    <!-- Menu Page: Personal Entries (Out of Room) -->
+    <section id="roomPersonalPane" class="menu-subpage hidden">
+      <div class="subpage-topbar">
+        <button type="button" class="btn btn-ghost btn-sm back-to-entry-btn">&larr; Back to Log Daily Spend</button>
+        <span class="tag-pill tag-amber">PERSONAL (OUT OF ROOM)</span>
+      </div>
+
+      <div class="kpi-strip">
+        <div class="kpi-card">
+          <span class="kpi-label">FRIENDS OWE YOU</span>
+          <strong id="personalReceivableVal" class="kpi-value net-pos">₹0.00</strong>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">YOU OWE FRIENDS</span>
+          <strong id="personalPayableVal" class="kpi-value net-neg">₹0.00</strong>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">PERSONAL NET</span>
+          <strong id="personalNetVal" class="kpi-value">₹0.00</strong>
+        </div>
+      </div>
+
+      <div class="entry-two-col">
+        <section class="card tactical-card">
+          <div class="card-header-row">
+            <div>
+              <span class="tag-pill tag-amber">OUT OF ROOM</span>
+              <h2>Pay / Record Friend Entry</h2>
+            </div>
+          </div>
+          <p class="muted-text personal-note">
+            Private to your device — never added to the shared flat total or squad splits.
+          </p>
+          <form id="personalEntryForm" class="stack-form">
+            <div class="two-col">
+              <div class="form-row">
+                <label for="personalFriendInput">Friend Name</label>
+                <input id="personalFriendInput" type="text" list="personalFriendSuggestions" placeholder="e.g. Kiran" maxlength="60" required />
+                <datalist id="personalFriendSuggestions"></datalist>
+              </div>
+              <div class="form-row">
+                <label for="personalDirectionSelect">Type</label>
+                <select id="personalDirectionSelect">
+                  <option value="gave">I Paid / Gave Friend (+)</option>
+                  <option value="received">I Borrowed / Received (-)</option>
+                </select>
+              </div>
+            </div>
+            <div class="two-col">
+              <div class="form-row">
+                <label for="personalAmountInput">Amount (<span class="curr-sym">₹</span>)</label>
+                <input id="personalAmountInput" type="number" step="0.01" min="0.01" placeholder="0.00" required class="amount-input" />
+              </div>
+              <div class="form-row">
+                <label for="personalDateInput">Date</label>
+                <input id="personalDateInput" type="date" required />
+              </div>
+            </div>
+            <div class="form-row">
+              <label for="personalTitleInput">Note / Reason</label>
+              <input id="personalTitleInput" type="text" placeholder="e.g. Paid for movie tickets / UPI transfer" maxlength="120" required />
+            </div>
+            <button type="submit" class="btn btn-primary btn-lg">SAVE PERSONAL ENTRY</button>
+          </form>
+        </section>
+
+        <div class="personal-right-col">
+          <section class="card tactical-card">
+            <div class="card-header-row">
+              <div>
+                <span class="tag-pill tag-green">OUT-OF-ROOM BALANCES</span>
+                <h2>Friends Summary</h2>
+              </div>
+            </div>
+            <div id="personalBalancesList" class="settlement-list"></div>
+          </section>
+
+          <section class="card tactical-card">
+            <div class="card-header-row">
+              <div>
+                <span class="tag-pill tag-amber">HISTORY</span>
+                <h2>Personal Entries</h2>
+              </div>
+            </div>
+            <div id="personalEntriesList" class="personal-entries-list"></div>
+          </section>
+        </div>
+      </div>
+    </section>
+
     <!-- Menu Page: Admin Approvals -->
     <section id="roomApprovalsPane" class="menu-subpage hidden">
       <div class="subpage-topbar">
@@ -679,7 +788,39 @@
     </section>
   </div>
 
-  <script src="/static/app.js?v=20261217b" defer></script>
+  <!-- SETTLE UP VERIFICATION MODAL -->
+  <div id="settleConfirmModal" class="edit-modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="settleConfirmModalTitle">
+    <section class="card tactical-card edit-modal-card">
+      <div class="card-header-row">
+        <div>
+          <span class="tag-pill tag-green">VERIFY SETTLEMENT</span>
+          <h2 id="settleConfirmModalTitle">Confirm Settle Up</h2>
+        </div>
+        <button type="button" id="closeSettleModalBtn" class="remove-member-btn" title="Close">&times;</button>
+      </div>
+      <div id="settleConfirmDetails" class="settle-confirm-box"></div>
+      <form id="settleConfirmForm" class="stack-form">
+        <div class="form-row">
+          <label for="settleConfirmInput">Type <strong>settle up</strong> to confirm</label>
+          <input
+            id="settleConfirmInput"
+            type="text"
+            placeholder="settle up"
+            autocomplete="off"
+            required
+          />
+        </div>
+        <div class="edit-modal-actions">
+          <button type="button" id="cancelSettleBtn" class="btn btn-ghost btn-sm">Cancel</button>
+          <button type="submit" id="confirmSettleBtn" class="btn btn-emerald btn-sm" disabled>
+            Confirm Settle Up
+          </button>
+        </div>
+      </form>
+    </section>
+  </div>
+
+  <script src="/static/app.js?v=20261217d" defer></script>
 </body>
 
 </html>

@@ -1053,6 +1053,149 @@ class SquadRoomAppTest(unittest.TestCase):
         self.assertEqual(clear_res.status_code, 200)
         self.assertEqual(clear_res.json()["snapshot"]["room"]["monthly_budget_cents"], 0)
 
+    def test_personal_out_of_room_entries_and_settle_verification_ui(self) -> None:
+        home = self.client.get("/")
+        self.assertEqual(home.status_code, 200)
+        self.assertIn("settleConfirmModal", home.text)
+        self.assertIn("settleConfirmInput", home.text)
+        self.assertIn("roomPersonalPane", home.text)
+        self.assertIn("personalEntryForm", home.text)
+        self.assertIn("recentEntriesCard", home.text)
+        self.assertIn("recentEntriesList", home.text)
+        self.assertIn("viewAllReportBtn", home.text)
+
+        create_res = self.client.post(
+            "/api/rooms",
+            json={
+                "name": "Flat 909",
+                "members": ["Alice", "Bob"],
+                "code": "PER909",
+                "require_approval": True,
+            },
+        )
+        self.assertEqual(create_res.status_code, 201)
+        owner_token = create_res.json()["owner_token"]
+        members = {m["name"]: m["id"] for m in create_res.json()["members"]}
+
+        # Approve Bob's device
+        req_id = self.client.post(
+            "/api/rooms/PER909/join-requests",
+            json={"device_id": "dev-bob", "name": "Bob"},
+        ).json()["request"]["id"]
+        self.client.post(
+            f"/api/rooms/PER909/join-requests/{req_id}/approve",
+            headers={"X-Owner-Token": owner_token},
+        )
+
+        # Add one flat expense so we can verify personal entries never alter room totals/balances
+        room_tx = self.client.post(
+            "/api/rooms/PER909/transactions",
+            headers={"X-Owner-Token": owner_token, "X-Device-Id": "dev-alice"},
+            json={
+                "paid_by_member_id": members["Alice"],
+                "title": "Electricity",
+                "amount": 400.0,
+                "tx_date": "2026-12-17",
+            },
+        )
+        self.assertEqual(room_tx.status_code, 201)
+
+        # Unapproved stranger cannot read or create personal entries
+        self.assertEqual(
+            self.client.get(
+                "/api/rooms/PER909/personal-entries",
+                headers={"X-Device-Id": "dev-stranger"},
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/rooms/PER909/personal-entries",
+                headers={"X-Device-Id": "dev-stranger"},
+                json={
+                    "friend_name": "Rohan",
+                    "direction": "gave",
+                    "title": "Tea",
+                    "amount": 50.0,
+                },
+            ).status_code,
+            403,
+        )
+
+        # Alice logs out-of-room personal entries for outside friend Rohan
+        gave_res = self.client.post(
+            "/api/rooms/PER909/personal-entries",
+            headers={"X-Owner-Token": owner_token, "X-Device-Id": "dev-alice"},
+            json={
+                "friend_name": "Rohan",
+                "direction": "gave",
+                "title": "Movie ticket",
+                "amount": 500.0,
+                "entry_date": "2026-12-17",
+            },
+        )
+        self.assertEqual(gave_res.status_code, 201)
+        gave_id = gave_res.json()["entry"]["id"]
+
+        recv_res = self.client.post(
+            "/api/rooms/PER909/personal-entries",
+            headers={"X-Owner-Token": owner_token, "X-Device-Id": "dev-alice"},
+            json={
+                "friend_name": "Rohan",
+                "direction": "received",
+                "title": "Part repayment",
+                "amount": 150.0,
+                "entry_date": "2026-12-17",
+            },
+        )
+        self.assertEqual(recv_res.status_code, 201)
+
+        personal_summary = recv_res.json()["personal"]["summary"]
+        self.assertEqual(personal_summary["count"], 2)
+        self.assertEqual(personal_summary["receivable"], 350.0)
+        self.assertEqual(personal_summary["payable"], 0.0)
+        self.assertEqual(personal_summary["net"], 350.0)
+        self.assertEqual(len(recv_res.json()["personal"]["friend_balances"]), 1)
+        self.assertEqual(
+            recv_res.json()["personal"]["friend_balances"][0]["friend_name"], "Rohan"
+        )
+        self.assertEqual(
+            recv_res.json()["personal"]["friend_balances"][0]["net_amount"], 350.0
+        )
+
+        # Shared room totals and settlements must stay completely untouched
+        snap = self.client.get(
+            "/api/rooms/PER909",
+            headers={"X-Owner-Token": owner_token, "X-Device-Id": "dev-alice"},
+        ).json()
+        self.assertEqual(snap["summary"]["total_expense"], 400.0)
+        self.assertEqual(snap["summary"]["transaction_count"], 1)
+        self.assertEqual(len(snap["settlements"]), 1)
+        self.assertEqual(snap["settlements"][0]["amount"], 200.0)
+
+        # Entries are private per device (Bob sees none of Alice's personal entries & cannot delete hers)
+        bob_list = self.client.get(
+            "/api/rooms/PER909/personal-entries",
+            headers={"X-Device-Id": "dev-bob"},
+        )
+        self.assertEqual(bob_list.status_code, 200)
+        self.assertEqual(bob_list.json()["entries"], [])
+
+        bob_del = self.client.delete(
+            f"/api/rooms/PER909/personal-entries/{gave_id}",
+            headers={"X-Device-Id": "dev-bob"},
+        )
+        self.assertEqual(bob_del.status_code, 404)
+
+        # Alice can delete her own personal entry
+        alice_del = self.client.delete(
+            f"/api/rooms/PER909/personal-entries/{gave_id}",
+            headers={"X-Owner-Token": owner_token, "X-Device-Id": "dev-alice"},
+        )
+        self.assertEqual(alice_del.status_code, 200)
+        self.assertEqual(alice_del.json()["personal"]["summary"]["payable"], 150.0)
+        self.assertEqual(alice_del.json()["personal"]["summary"]["net"], -150.0)
+
 
 if __name__ == "__main__":
     unittest.main()

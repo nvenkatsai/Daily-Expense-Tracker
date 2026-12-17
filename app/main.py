@@ -87,6 +87,14 @@ class UpdateBudgetRequest(BaseModel):
     monthly_budget: float = Field(..., ge=0)
 
 
+class CreatePersonalEntryRequest(BaseModel):
+    friend_name: str = Field(..., min_length=1, max_length=60)
+    direction: Literal["gave", "received"] = "gave"
+    title: str = Field(default="Personal payment", max_length=120)
+    amount: float = Field(..., gt=0)
+    entry_date: str | None = None
+
+
 class UpdateTransactionRequest(BaseModel):
     paid_by_member_id: int
     title: str = Field(..., min_length=1, max_length=120)
@@ -895,6 +903,89 @@ async def delete_transaction_endpoint(
     if snap is None:
         return {"deleted": deleted}
     return {"deleted": deleted, "snapshot": snap}
+
+
+def _resolve_personal_owner_key(code: str, request: Request, is_owner: bool) -> str:
+    device_id = (request.headers.get("X-Device-Id") or "").strip()[:64]
+    if device_id:
+        return device_id
+    if is_owner:
+        return f"owner:{code.strip().upper()}"
+    raise HTTPException(status_code=400, detail="X-Device-Id header is required for personal entries.")
+
+
+@app.get("/api/rooms/{code}/personal-entries")
+def list_personal_entries_endpoint(code: str, request: Request) -> Any:
+    """Return the caller's out-of-room personal entries and per-friend balances."""
+    def _load() -> Any:
+        _, is_owner, denied = _check_room_access(code, request)
+        if denied is not None:
+            return denied
+        owner_key = _resolve_personal_owner_key(code, request, is_owner)
+        return database.list_personal_entries(code, owner_key)
+
+    try:
+        return _run_with_schema_retry(_load)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/rooms/{code}/personal-entries", status_code=201)
+def create_personal_entry_endpoint(
+    code: str, req: CreatePersonalEntryRequest, request: Request
+) -> Any:
+    """Record an out-of-room personal payment/loan with a friend."""
+    entry_date = (req.entry_date or "").strip() or date.today().isoformat()
+    try:
+        amount_cents = to_cents(req.amount)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    def _work() -> Any:
+        _, is_owner, denied = _check_room_access(code, request)
+        if denied is not None:
+            return denied
+        owner_key = _resolve_personal_owner_key(code, request, is_owner)
+        entry = database.create_personal_entry(
+            room_code=code,
+            owner_key=owner_key,
+            friend_name=req.friend_name,
+            direction=req.direction,
+            title=req.title,
+            amount_cents=amount_cents,
+            entry_date=entry_date,
+        )
+        personal = database.list_personal_entries(code, owner_key)
+        return {"entry": entry, "personal": personal}
+
+    try:
+        return _run_with_schema_retry(_work)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/rooms/{code}/personal-entries/{entry_id}")
+def delete_personal_entry_endpoint(code: str, entry_id: int, request: Request) -> Any:
+    """Delete one of the caller's out-of-room personal entries."""
+    def _work() -> Any:
+        _, is_owner, denied = _check_room_access(code, request)
+        if denied is not None:
+            return denied
+        owner_key = _resolve_personal_owner_key(code, request, is_owner)
+        deleted = database.delete_personal_entry(code, owner_key, entry_id)
+        personal = database.list_personal_entries(code, owner_key)
+        return {"deleted": deleted, "personal": personal}
+
+    try:
+        return _run_with_schema_retry(_work)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.put("/api/rooms/{code}/transactions/{tx_id}")

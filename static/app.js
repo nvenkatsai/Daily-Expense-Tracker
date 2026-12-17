@@ -23,6 +23,8 @@
     splitMemberIds: null,
     editingTxId: null,
     editSplitMemberIds: null,
+    pendingSettle: null,
+    personalData: null,
     ws: null,
     wsReconnectTimer: null,
     wsFailures: 0,
@@ -814,6 +816,7 @@
     report: "roomReportPane",
     categories: "roomCategoriesPane",
     budget: "roomBudgetPane",
+    personal: "roomPersonalPane",
     notepad: "roomNotepadPane",
     squad: "roomSquadPane",
     approvals: "roomApprovalsPane",
@@ -837,6 +840,9 @@
     });
     closeRoomMenu();
     window.scrollTo(0, 0);
+    if (target === "personal") {
+      loadPersonalEntries().catch(() => {});
+    }
   }
 
   // Enter / Leave Room
@@ -851,6 +857,8 @@
     state.splitMemberIds = null;
     state.editingTxId = null;
     state.editSplitMemberIds = null;
+    state.pendingSettle = null;
+    state.personalData = null;
     state.filters = { month: "", date_from: "", date_to: "", member_id: "", category: "" };
     if ($("filterMonth")) $("filterMonth").value = "";
     $("filterFrom").value = "";
@@ -859,6 +867,8 @@
     $("filterCategory").value = "";
     if ($("txPaidBy")) $("txPaidBy").value = "";
     if ($("editTxModal")) $("editTxModal").classList.add("hidden");
+    if ($("settleConfirmModal")) $("settleConfirmModal").classList.add("hidden");
+    if ($("personalDateInput")) $("personalDateInput").value = todayIso();
 
     localStorage.setItem("squadroom_last_room", state.roomCode);
 
@@ -985,6 +995,8 @@
   function leaveRoom() {
     document.documentElement.classList.remove("boot-to-room");
     closeRoomMenu();
+    closeSettleConfirmModal();
+    state.personalData = null;
     stopApprovalPolling();
     gateRoomCode = null;
     localStorage.removeItem("squadroom_last_room");
@@ -1331,8 +1343,9 @@
       $("footerFilteredSpend").textContent = formatMoney(summary.filtered_expense, currency);
     }
 
-    // Daily Report
+    // Daily Report & Recent 5 Entries
     renderDailyReport(daily_report, currency);
+    renderRecentEntries(state.allTransactions, currency);
 
     // Spend by Category & Monthly Budget
     renderCategoryBreakdown(snap.category_breakdown || [], summary.total_expense, currency);
@@ -1845,6 +1858,252 @@
     });
   }
 
+  function openSettleConfirmModal(pending) {
+    state.pendingSettle = pending;
+    const modal = $("settleConfirmModal");
+    const details = $("settleConfirmDetails");
+    const input = $("settleConfirmInput");
+    const confirmBtn = $("confirmSettleBtn");
+    if (!modal || !details || !input || !confirmBtn) return;
+
+    const currency = state.snapshot?.room?.currency || "₹";
+    details.textContent =
+      pending.kind === "personal"
+        ? `Personal Settle: ${pending.label} • ${formatMoney(pending.amount, currency)}`
+        : `${pending.fromName} → ${pending.toName} • ${formatMoney(pending.amount, currency)}`;
+    input.value = "";
+    confirmBtn.disabled = true;
+    modal.classList.remove("hidden");
+    requestAnimationFrame(() => {
+      try {
+        input.focus();
+      } catch {
+        // Ignore
+      }
+    });
+  }
+
+  function closeSettleConfirmModal() {
+    state.pendingSettle = null;
+    const modal = $("settleConfirmModal");
+    const input = $("settleConfirmInput");
+    const confirmBtn = $("confirmSettleBtn");
+    if (modal) modal.classList.add("hidden");
+    if (input) input.value = "";
+    if (confirmBtn) confirmBtn.disabled = true;
+  }
+
+  async function executeFlatSettlement(pending) {
+    const { fromId, toId, fromName, toName, amount } = pending;
+    const title = `Settlement: ${fromName} → ${toName}`;
+    const txDate = todayIso();
+    const amtCents = toCents(amount);
+    const members = state.snapshot?.members || [];
+    const payer = members.find((m) => Number(m.id) === fromId);
+    const receiver = members.find((m) => Number(m.id) === toId);
+    const tempTxId = -Date.now();
+    const optimisticTx = {
+      id: tempTxId,
+      room_code: state.roomCode,
+      paid_by_member_id: fromId,
+      paid_by_name: payer?.name || fromName,
+      paid_by_color: payer?.color || "#10b981",
+      title,
+      category: "Settlement",
+      amount_cents: amtCents,
+      amount: amtCents / 100,
+      tx_date: txDate,
+      tx_type: "settlement",
+      notes: "",
+      created_by_name: state.activePlayer,
+      splits: [
+        {
+          member_id: toId,
+          member_name: receiver?.name || toName,
+          member_color: receiver?.color || "#f5a623",
+          share_cents: amtCents,
+          share_amount: amtCents / 100,
+        },
+      ],
+    };
+    markLocalEvent(`tx_added:${title}:${amtCents}:${txDate}`);
+    try {
+      await runOptimisticMutation(
+        (prevSnap, prevAllTxs) => {
+          const nextTxs = [optimisticTx, ...prevAllTxs];
+          return {
+            nextAllTxs: nextTxs,
+            nextSnap: rebuildLocalSnapshot(prevSnap, prevSnap.members || [], nextTxs, state.filters),
+          };
+        },
+        () =>
+          apiRequest(`/api/rooms/${encodeURIComponent(state.roomCode)}/transactions`, {
+            method: "POST",
+            headers: { "X-Lite-Response": "1" },
+            body: JSON.stringify({
+              paid_by_member_id: fromId,
+              title,
+              amount,
+              tx_date: txDate,
+              category: "Settlement",
+              tx_type: "settlement",
+              created_by_name: state.activePlayer,
+              split_member_ids: [toId],
+            }),
+          }),
+        `${title} recorded!`,
+        (res, curSnap, curAllTxs) => {
+          if (!res.transaction) return null;
+          const nextTxs = curAllTxs.map((t) => (t.id === tempTxId ? res.transaction : t));
+          return {
+            nextAllTxs: nextTxs,
+            nextSnap: rebuildLocalSnapshot(curSnap, curSnap.members || [], nextTxs, state.filters),
+          };
+        }
+      );
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  }
+
+  async function loadPersonalEntries() {
+    if (!state.roomCode) return;
+    const data = await apiRequest(
+      `/api/rooms/${encodeURIComponent(state.roomCode)}/personal-entries`
+    );
+    state.personalData = data;
+    renderPersonalEntries(data);
+  }
+
+  function renderPersonalEntries(data) {
+    const currency = data?.currency || state.snapshot?.room?.currency || "₹";
+    const summary = data?.summary || { receivable: 0, payable: 0, net: 0, net_cents: 0 };
+    const balances = data?.friend_balances || [];
+    const entries = data?.entries || [];
+
+    if ($("personalReceivableVal")) {
+      $("personalReceivableVal").textContent = formatMoney(summary.receivable || 0, currency);
+    }
+    if ($("personalPayableVal")) {
+      $("personalPayableVal").textContent = formatMoney(summary.payable || 0, currency);
+    }
+    if ($("personalNetVal")) {
+      const netEl = $("personalNetVal");
+      const nc = Number(summary.net_cents || 0);
+      netEl.textContent = nc > 0 ? `+${formatMoney(summary.net, currency)}` : formatMoney(summary.net || 0, currency);
+      netEl.className = `kpi-value ${nc > 0 ? "net-pos" : nc < 0 ? "net-neg" : "net-zero"}`;
+    }
+
+    const dl = $("personalFriendSuggestions");
+    if (dl) {
+      dl.innerHTML = balances
+        .map((b) => `<option value="${escapeHtml(b.friend_name)}"></option>`)
+        .join("");
+    }
+
+    const balEl = $("personalBalancesList");
+    if (balEl) {
+      if (!balances.length) {
+        balEl.innerHTML = `<p class="muted-text">No personal out-of-room entries yet.</p>`;
+      } else {
+        balEl.innerHTML = balances
+          .map((b) => {
+            const nc = Number(b.net_cents || 0);
+            const statusText =
+              nc > 0
+                ? `${escapeHtml(b.friend_name)} owes you ${formatMoney(b.net_amount, currency)}`
+                : nc < 0
+                  ? `You owe ${escapeHtml(b.friend_name)} ${formatMoney(Math.abs(b.net_amount), currency)}`
+                  : `${escapeHtml(b.friend_name)} • Settled`;
+            const cls = nc > 0 ? "net-pos" : nc < 0 ? "net-neg" : "net-zero";
+            return `
+              <div class="settlement-row">
+                <div class="settlement-flow">
+                  <strong class="${cls}">${statusText}</strong>
+                </div>
+                ${nc !== 0
+                  ? `<button
+                        type="button"
+                        class="btn btn-emerald btn-sm personal-settle-btn"
+                        data-friend="${escapeHtml(b.friend_name)}"
+                        data-net-cents="${nc}"
+                      >Settle Up</button>`
+                  : ""
+                }
+              </div>`;
+          })
+          .join("");
+
+        balEl.querySelectorAll(".personal-settle-btn").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const friendName = btn.dataset.friend || "";
+            const nc = Number(btn.dataset.netCents || 0);
+            const amt = Math.abs(nc) / 100;
+            const direction = nc > 0 ? "received" : "gave";
+            const label =
+              nc > 0 ? `${friendName} → You` : `You → ${friendName}`;
+            openSettleConfirmModal({
+              kind: "personal",
+              friendName,
+              direction,
+              amount: amt,
+              label,
+            });
+          });
+        });
+      }
+    }
+
+    const listEl = $("personalEntriesList");
+    if (listEl) {
+      if (!entries.length) {
+        listEl.innerHTML = `<p class="muted-text">Add an out-of-room payment on the left to track it separately from the flat.</p>`;
+      } else {
+        listEl.innerHTML = entries
+          .map((e) => {
+            const isGave = e.direction === "gave";
+            const sign = isGave ? "+" : "-";
+            const amtCls = isGave ? "net-pos" : "net-neg";
+            const dirLabel = isGave ? "You paid / gave" : "You borrowed / received";
+            return `
+              <div class="personal-entry-row">
+                <div class="personal-entry-info">
+                  <div class="personal-entry-title">${escapeHtml(e.friend_name)} • ${escapeHtml(e.title)}</div>
+                  <div class="personal-entry-sub">${escapeHtml(e.entry_date)} • ${dirLabel}</div>
+                </div>
+                <div class="personal-entry-right">
+                  <span class="personal-entry-amt ${amtCls}">${sign}${formatMoney(e.amount, currency)}</span>
+                  <button type="button" class="remove-member-btn del-personal-btn" data-entry-id="${e.id}" title="Delete personal entry">&times;</button>
+                </div>
+              </div>`;
+          })
+          .join("");
+
+        listEl.querySelectorAll(".del-personal-btn").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            const entryId = Number(btn.dataset.entryId);
+            btn.disabled = true;
+            try {
+              const res = await apiRequest(
+                `/api/rooms/${encodeURIComponent(state.roomCode)}/personal-entries/${entryId}`,
+                { method: "DELETE" }
+              );
+              if (res.personal) {
+                state.personalData = res.personal;
+                renderPersonalEntries(res.personal);
+              }
+              showToast("Personal entry removed.", "info");
+            } catch (err) {
+              if (!handleRoomAccessRevoked(err)) showToast(err.message, "error");
+            } finally {
+              btn.disabled = false;
+            }
+          });
+        });
+      }
+    }
+  }
+
   function renderSettlements(settlements, currency) {
     const container = $("settlementList");
     if (!settlements.length) {
@@ -1881,183 +2140,80 @@
       .join("");
 
     container.querySelectorAll(".settle-btn").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const fromId = Number(btn.dataset.from);
-        const toId = Number(btn.dataset.to);
-        const amt = Number(btn.dataset.amount);
-        const title = `Settlement: ${btn.dataset.fromName} → ${btn.dataset.toName}`;
-        const txDate = todayIso();
-        const amtCents = toCents(amt);
-        const members = state.snapshot?.members || [];
-        const payer = members.find((m) => Number(m.id) === fromId);
-        const receiver = members.find((m) => Number(m.id) === toId);
-        const tempTxId = -Date.now();
-        const optimisticTx = {
-          id: tempTxId,
-          room_code: state.roomCode,
-          paid_by_member_id: fromId,
-          paid_by_name: payer?.name || btn.dataset.fromName,
-          paid_by_color: payer?.color || "#10b981",
-          title,
-          category: "Settlement",
-          amount_cents: amtCents,
-          amount: amtCents / 100,
-          tx_date: txDate,
-          tx_type: "settlement",
-          notes: "",
-          created_by_name: state.activePlayer,
-          splits: [
-            {
-              member_id: toId,
-              member_name: receiver?.name || btn.dataset.toName,
-              member_color: receiver?.color || "#f5a623",
-              share_cents: amtCents,
-              share_amount: amtCents / 100,
-            },
-          ],
-        };
-        markLocalEvent(`tx_added:${title}:${amtCents}:${txDate}`);
-        try {
-          await runOptimisticMutation(
-            (prevSnap, prevAllTxs) => {
-              const nextTxs = [optimisticTx, ...prevAllTxs];
-              return {
-                nextAllTxs: nextTxs,
-                nextSnap: rebuildLocalSnapshot(prevSnap, prevSnap.members || [], nextTxs, state.filters),
-              };
-            },
-            () =>
-              apiRequest(`/api/rooms/${encodeURIComponent(state.roomCode)}/transactions`, {
-                method: "POST",
-                headers: { "X-Lite-Response": "1" },
-                body: JSON.stringify({
-                  paid_by_member_id: fromId,
-                  title,
-                  amount: amt,
-                  tx_date: txDate,
-                  category: "Settlement",
-                  tx_type: "settlement",
-                  created_by_name: state.activePlayer,
-                  split_member_ids: [toId],
-                }),
-              }),
-            `${title} recorded!`,
-            (res, curSnap, curAllTxs) => {
-              if (!res.transaction) return null;
-              const nextTxs = curAllTxs.map((t) => (t.id === tempTxId ? res.transaction : t));
-              return {
-                nextAllTxs: nextTxs,
-                nextSnap: rebuildLocalSnapshot(curSnap, curSnap.members || [], nextTxs, state.filters),
-              };
-            }
-          );
-        } catch (err) {
-          showToast(err.message, "error");
-        }
+      btn.addEventListener("click", () => {
+        openSettleConfirmModal({
+          kind: "flat",
+          fromId: Number(btn.dataset.from),
+          toId: Number(btn.dataset.to),
+          fromName: btn.dataset.fromName || "",
+          toName: btn.dataset.toName || "",
+          amount: Number(btn.dataset.amount),
+        });
       });
     });
   }
 
-  function renderDailyReport(dailyReport, currency) {
-    const container = $("dailyReportContainer");
-    if (!dailyReport.length) {
-      container.innerHTML = `
-        <div class="empty-state">
-          <h3>No transactions recorded yet</h3>
-          <p>Use <strong>Log Daily Spend</strong> on the left to drop your first flat expense. Everyone connected to this flat will see it live!</p>
-        </div>`;
-      return;
-    }
+  function renderTransactionRowHtml(tx, currency, { showDate = false } = {}) {
+    const isSettle = tx.tx_type === "settlement";
+    const catClass = isSettle
+      ? "settle-badge"
+      : `cat-${String(tx.category || "general").toLowerCase().replace(/[^a-z0-9]/g, "")}`;
+    const splitText = (tx.splits || [])
+      .map((sp) => `${sp.member_name}: ${formatMoney(sp.share_amount, currency)}`)
+      .join(" • ");
+    const datePrefix = showDate && tx.tx_date ? `${formatDateHeading(tx.tx_date).label} • ` : "";
+    const loggedBy = tx.created_by_name ? ` • Added by ${tx.created_by_name}` : "";
+    const notesHtml = tx.notes ? ` • <em>${escapeHtml(tx.notes)}</em>` : "";
 
-    container.innerHTML = dailyReport
-      .map((day) => {
-        const heading = formatDateHeading(day.date);
-        const memberPills = day.member_breakdown
-          .map(
-            (mb) => `
-            <span class="day-member-pill" style="border-color:${escapeHtml(mb.color)}55">
-              ${escapeHtml(mb.name)}: <strong>${formatMoney(mb.paid_amount, currency)}</strong>
-            </span>`
-          )
-          .join("");
+    return `
+      <div class="tx-row ${isSettle ? "tx-settlement" : ""}">
+        <span class="avatar" style="background:${escapeHtml(tx.paid_by_color)}">
+          ${escapeHtml(initials(tx.paid_by_name))}
+        </span>
+        <div class="tx-main">
+          <div class="tx-title-line">
+            <span class="tx-title">${escapeHtml(tx.title)}</span>
+            <span class="cat-badge ${catClass}">
+              ${isSettle ? "SETTLEMENT" : escapeHtml(tx.category)}
+            </span>
+          </div>
+          <div class="tx-meta">
+            ${escapeHtml(datePrefix)}Paid by <strong>${escapeHtml(tx.paid_by_name)}</strong>${escapeHtml(loggedBy)}${notesHtml}
+          </div>
+          <div class="tx-splits-line">Split: ${escapeHtml(splitText)}</div>
+        </div>
+        <div class="tx-amount">${formatMoney(tx.amount, currency)}</div>
+        <div class="tx-actions">
+          ${!isSettle && Number(tx.id) > 0
+            ? `<button
+                type="button"
+                class="tx-edit-btn"
+                data-tx-id="${tx.id}"
+                title="Edit entry"
+                aria-label="Edit entry"
+              >
+                <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"></path><path d="M16.5 3.5a2.121 2.121 0 1 1 3 3L7 19l-4 1 1-4Z"></path></svg>
+              </button>`
+            : ""
+          }
+          ${state.isOwner
+            ? `<button
+                type="button"
+                class="tx-delete-btn"
+                data-tx-id="${tx.id}"
+                title="Delete entry"
+                aria-label="Delete entry"
+              >
+                <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path><path d="M10 11v6"></path><path d="M14 11v6"></path></svg>
+              </button>`
+            : ""
+          }
+        </div>
+      </div>`;
+  }
 
-        const txRows = day.transactions
-          .map((tx) => {
-            const isSettle = tx.tx_type === "settlement";
-            const catClass = isSettle
-              ? "settle-badge"
-              : `cat-${String(tx.category || "general").toLowerCase().replace(/[^a-z0-9]/g, "")}`;
-            const splitText = (tx.splits || [])
-              .map((sp) => `${sp.member_name}: ${formatMoney(sp.share_amount, currency)}`)
-              .join(" • ");
-            const loggedBy = tx.created_by_name ? ` • Added by ${tx.created_by_name}` : "";
-            const notesHtml = tx.notes ? ` • <em>${escapeHtml(tx.notes)}</em>` : "";
-
-            return `
-              <div class="tx-row ${isSettle ? "tx-settlement" : ""}">
-                <span class="avatar" style="background:${escapeHtml(tx.paid_by_color)}">
-                  ${escapeHtml(initials(tx.paid_by_name))}
-                </span>
-                <div class="tx-main">
-                  <div class="tx-title-line">
-                    <span class="tx-title">${escapeHtml(tx.title)}</span>
-                    <span class="cat-badge ${catClass}">
-                      ${isSettle ? "SETTLEMENT" : escapeHtml(tx.category)}
-                    </span>
-                  </div>
-                  <div class="tx-meta">
-                    Paid by <strong>${escapeHtml(tx.paid_by_name)}</strong>${escapeHtml(loggedBy)}${notesHtml}
-                  </div>
-                  <div class="tx-splits-line">Split: ${escapeHtml(splitText)}</div>
-                </div>
-                <div class="tx-amount">${formatMoney(tx.amount, currency)}</div>
-                <div class="tx-actions">
-                  ${!isSettle && Number(tx.id) > 0
-                    ? `<button
-                        type="button"
-                        class="tx-edit-btn"
-                        data-tx-id="${tx.id}"
-                        title="Edit entry"
-                        aria-label="Edit entry"
-                      >
-                        <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"></path><path d="M16.5 3.5a2.121 2.121 0 1 1 3 3L7 19l-4 1 1-4Z"></path></svg>
-                      </button>`
-                    : ""
-                  }
-                  ${state.isOwner
-                    ? `<button
-                        type="button"
-                        class="tx-delete-btn"
-                        data-tx-id="${tx.id}"
-                        title="Delete entry"
-                        aria-label="Delete entry"
-                      >
-                        <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path><path d="M10 11v6"></path><path d="M14 11v6"></path></svg>
-                      </button>`
-                    : ""
-                  }
-                </div>
-              </div>`;
-          })
-          .join("");
-
-        return `
-          <article class="day-card">
-            <header class="day-header">
-              <div>
-                <span class="day-date-title">${escapeHtml(heading.label)}</span>
-                <span class="day-sub">${escapeHtml(heading.sub)} • ${day.tx_count} ${day.tx_count === 1 ? "entry" : "entries"}</span>
-              </div>
-              <div class="day-totals">
-                ${memberPills}
-                <span class="day-grand-total">Day Total: ${formatMoney(day.expense_total, currency)}</span>
-              </div>
-            </header>
-            <div class="tx-list">${txRows}</div>
-          </article>`;
-      })
-      .join("");
-
+  function bindTransactionRowActions(container) {
+    if (!container) return;
     container.querySelectorAll(".tx-edit-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
         openEditTxModal(Number(btn.dataset.txId));
@@ -2087,6 +2243,76 @@
         }
       });
     });
+  }
+
+  function renderRecentEntries(transactions, currency) {
+    const container = $("recentEntriesList");
+    if (!container) return;
+    const sorted = (Array.isArray(transactions) ? transactions : [])
+      .slice()
+      .sort(
+        (a, b) =>
+          String(b.tx_date || "").localeCompare(String(a.tx_date || "")) ||
+          (Number(b.id) || 0) - (Number(a.id) || 0)
+      )
+      .slice(0, 5);
+
+    if (!sorted.length) {
+      container.innerHTML = `<p class="muted-text">No entries logged yet. Broadcast an expense on the left to see it here.</p>`;
+      return;
+    }
+
+    container.innerHTML = sorted
+      .map((tx) => renderTransactionRowHtml(tx, currency, { showDate: true }))
+      .join("");
+    bindTransactionRowActions(container);
+  }
+
+  function renderDailyReport(dailyReport, currency) {
+    const container = $("dailyReportContainer");
+    if (!dailyReport.length) {
+      container.innerHTML = `
+        <div class="empty-state">
+          <h3>No transactions recorded yet</h3>
+          <p>Use <strong>Log Daily Spend</strong> on the left to drop your first flat expense. Everyone connected to this flat will see it live!</p>
+        </div>`;
+      return;
+    }
+
+    container.innerHTML = dailyReport
+      .map((day) => {
+        const heading = formatDateHeading(day.date);
+        const memberPills = day.member_breakdown
+          .map(
+            (mb) => `
+            <span class="day-member-pill" style="border-color:${escapeHtml(mb.color)}55">
+              ${escapeHtml(mb.name)}: <strong>${formatMoney(mb.paid_amount, currency)}</strong>
+            </span>`
+          )
+          .join("");
+
+        const txRows = day.transactions
+          .map((tx) => renderTransactionRowHtml(tx, currency))
+          .join("");
+
+        return `
+          <article class="day-card">
+            <header class="day-header">
+              <div>
+                <span class="day-date-title">${escapeHtml(heading.label)}</span>
+                <span class="day-sub">${escapeHtml(heading.sub)} • ${day.tx_count} ${day.tx_count === 1 ? "entry" : "entries"}</span>
+              </div>
+              <div class="day-totals">
+                ${memberPills}
+                <span class="day-grand-total">Day Total: ${formatMoney(day.expense_total, currency)}</span>
+              </div>
+            </header>
+            <div class="tx-list">${txRows}</div>
+          </article>`;
+      })
+      .join("");
+
+    bindTransactionRowActions(container);
   }
 
   // Event Listeners
@@ -2339,6 +2565,10 @@
       btn.addEventListener("click", () => setRoomTab("entry"));
     });
 
+    if ($("viewAllReportBtn")) {
+      $("viewAllReportBtn").addEventListener("click", () => setRoomTab("report"));
+    }
+
     if ($("ownerActionBtn")) {
       $("ownerActionBtn").addEventListener("click", closeRoomMenu);
     }
@@ -2383,6 +2613,101 @@
           await saveBudgetAmount(0);
         });
       }
+    }
+
+    if ($("settleConfirmInput") && $("confirmSettleBtn")) {
+      $("settleConfirmInput").addEventListener("input", () => {
+        const ok = $("settleConfirmInput").value.trim().toLowerCase() === "settle up";
+        $("confirmSettleBtn").disabled = !ok;
+      });
+    }
+    if ($("closeSettleModalBtn")) {
+      $("closeSettleModalBtn").addEventListener("click", closeSettleConfirmModal);
+    }
+    if ($("cancelSettleBtn")) {
+      $("cancelSettleBtn").addEventListener("click", closeSettleConfirmModal);
+    }
+    if ($("settleConfirmForm")) {
+      $("settleConfirmForm").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const typed = ($("settleConfirmInput")?.value || "").trim().toLowerCase();
+        if (typed !== "settle up") {
+          showToast('Type "settle up" to confirm settlement.', "error");
+          $("settleConfirmInput")?.focus();
+          return;
+        }
+        const pending = state.pendingSettle;
+        closeSettleConfirmModal();
+        if (!pending) return;
+
+        if (pending.kind === "personal") {
+          try {
+            const res = await apiRequest(
+              `/api/rooms/${encodeURIComponent(state.roomCode)}/personal-entries`,
+              {
+                method: "POST",
+                body: JSON.stringify({
+                  friend_name: pending.friendName,
+                  direction: pending.direction,
+                  title: "Settle up",
+                  amount: pending.amount,
+                  entry_date: todayIso(),
+                }),
+              }
+            );
+            if (res.personal) {
+              state.personalData = res.personal;
+              renderPersonalEntries(res.personal);
+            }
+            showToast(`Personal balance settled with ${pending.friendName}!`, "success");
+          } catch (err) {
+            if (!handleRoomAccessRevoked(err)) showToast(err.message, "error");
+          }
+          return;
+        }
+
+        await executeFlatSettlement(pending);
+      });
+    }
+
+    if ($("personalEntryForm")) {
+      $("personalEntryForm").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        if (!state.roomCode) return;
+        const friend_name = ($("personalFriendInput")?.value || "").trim();
+        const direction = $("personalDirectionSelect")?.value || "gave";
+        const amount = parseFloat($("personalAmountInput")?.value || "0");
+        const entry_date = $("personalDateInput")?.value || todayIso();
+        const title = ($("personalTitleInput")?.value || "").trim() || "Personal payment";
+        if (!friend_name || !amount || amount <= 0) {
+          showToast("Enter friend name and valid amount.", "error");
+          return;
+        }
+        try {
+          const res = await apiRequest(
+            `/api/rooms/${encodeURIComponent(state.roomCode)}/personal-entries`,
+            {
+              method: "POST",
+              body: JSON.stringify({
+                friend_name,
+                direction,
+                amount,
+                entry_date,
+                title,
+              }),
+            }
+          );
+          if ($("personalAmountInput")) $("personalAmountInput").value = "";
+          if ($("personalTitleInput")) $("personalTitleInput").value = "";
+          if (res.personal) {
+            state.personalData = res.personal;
+            renderPersonalEntries(res.personal);
+          }
+          showToast(`Saved personal entry with ${friend_name}!`, "success");
+        } catch (err) {
+          if (!handleRoomAccessRevoked(err)) showToast(err.message, "error");
+        }
+      });
     }
 
     $("addMemberForm").addEventListener("submit", async (e) => {

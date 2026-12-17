@@ -524,6 +524,7 @@ def init_db() -> None:
                 notepad VARCHAR(2000) NOT NULL DEFAULT '',
                 notepad_updated_by VARCHAR(40) NOT NULL DEFAULT '',
                 notepad_updated_at VARCHAR(40) NOT NULL DEFAULT '',
+                monthly_budget_cents BIGINT NOT NULL DEFAULT 0,
                 created_at VARCHAR(40) NOT NULL
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
             """,
@@ -631,6 +632,10 @@ def init_db() -> None:
                     session.execute(
                         "ALTER TABLE rooms ADD COLUMN notepad_updated_at VARCHAR(40) NOT NULL DEFAULT ''"
                     )
+                if "monthly_budget_cents" not in cols:
+                    session.execute(
+                        "ALTER TABLE rooms ADD COLUMN monthly_budget_cents BIGINT NOT NULL DEFAULT 0"
+                    )
                 member_cols = {
                     str(r["Field"]).lower()
                     for r in session.execute("SHOW COLUMNS FROM members").fetchall()
@@ -679,6 +684,7 @@ def init_db() -> None:
                 notepad TEXT NOT NULL DEFAULT '',
                 notepad_updated_by TEXT NOT NULL DEFAULT '',
                 notepad_updated_at TEXT NOT NULL DEFAULT '',
+                monthly_budget_cents INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
             );
 
@@ -758,6 +764,10 @@ def init_db() -> None:
         if "notepad_updated_at" not in sqlite_cols:
             session.conn.execute(
                 "ALTER TABLE rooms ADD COLUMN notepad_updated_at TEXT NOT NULL DEFAULT ''"
+            )
+        if "monthly_budget_cents" not in sqlite_cols:
+            session.conn.execute(
+                "ALTER TABLE rooms ADD COLUMN monthly_budget_cents INTEGER NOT NULL DEFAULT 0"
             )
         member_sqlite_cols = {
             str(r["name"]).lower()
@@ -854,6 +864,7 @@ def create_room(
         "notepad": "",
         "notepad_updated_by": "",
         "notepad_updated_at": "",
+        "monthly_budget_cents": 0,
         "created_at": now,
         "has_owner_lock": bool(owner_token),
     }
@@ -868,7 +879,7 @@ def get_room_with_owner_check(
     """Fetch room metadata and verify owner token in a single query."""
     with get_conn() as conn:
         row = conn.execute(
-            "SELECT code, name, currency, owner_name, owner_token, require_approval, notepad, notepad_updated_by, notepad_updated_at, created_at FROM rooms WHERE code = ?",
+            "SELECT code, name, currency, owner_name, owner_token, require_approval, notepad, notepad_updated_by, notepad_updated_at, monthly_budget_cents, created_at FROM rooms WHERE code = ?",
             (room_code.strip().upper(),),
         ).fetchone()
         if not row:
@@ -877,6 +888,7 @@ def get_room_with_owner_check(
         stored = str(data.pop("owner_token", "") or "")
         data["has_owner_lock"] = bool(stored)
         data["require_approval"] = bool(data.get("require_approval"))
+        data["monthly_budget_cents"] = int(data.get("monthly_budget_cents") or 0)
         if not stored:
             is_owner = True
         else:
@@ -915,6 +927,29 @@ def update_room_notepad(
         "notepad": clean_note,
         "notepad_updated_by": clean_author,
         "notepad_updated_at": now,
+    }
+
+
+def update_room_budget(
+    room_code: str,
+    monthly_budget_cents: int,
+) -> dict[str, Any]:
+    """Update the room's monthly spending budget target in minor units (0 clears)."""
+    code = room_code.strip().upper()
+    if monthly_budget_cents < 0:
+        raise ValueError("Monthly budget cannot be negative.")
+    with get_conn() as conn:
+        existing = conn.execute("SELECT 1 FROM rooms WHERE code = ?", (code,)).fetchone()
+        if not existing:
+            raise LookupError(f"Room '{code}' not found.")
+        conn.execute(
+            "UPDATE rooms SET monthly_budget_cents = ? WHERE code = ?",
+            (monthly_budget_cents, code),
+        )
+    return {
+        "room_code": code,
+        "monthly_budget_cents": monthly_budget_cents,
+        "monthly_budget": round(monthly_budget_cents / 100, 2),
     }
 
 

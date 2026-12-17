@@ -643,9 +643,33 @@
     const dailyReport = buildDailyReportLocal(members, filteredTxs);
 
     let totalExpenseCents = 0;
+    const catTotals = new Map();
+    const catCounts = new Map();
+    const currentMonth = todayIso().slice(0, 7);
+    let currentMonthSpendCents = 0;
+
     allTxs.forEach((t) => {
-      if ((t.tx_type || "expense") === "expense") totalExpenseCents += Number(t.amount_cents) || 0;
+      if ((t.tx_type || "expense") !== "expense") return;
+      const amt = Number(t.amount_cents) || 0;
+      totalExpenseCents += amt;
+      const catName = String(t.category || "General").trim() || "General";
+      catTotals.set(catName, (catTotals.get(catName) || 0) + amt);
+      catCounts.set(catName, (catCounts.get(catName) || 0) + 1);
+      if (String(t.tx_date || "").startsWith(`${currentMonth}-`)) {
+        currentMonthSpendCents += amt;
+      }
     });
+
+    const categoryBreakdown = [...catTotals.entries()]
+      .sort((a, b) => (b[1] - a[1]) || a[0].toLowerCase().localeCompare(b[0].toLowerCase()))
+      .map(([cat, cents]) => ({
+        category: cat,
+        amount_cents: cents,
+        amount: cents / 100,
+        tx_count: catCounts.get(cat) || 0,
+        percent: totalExpenseCents > 0 ? Math.round((cents / totalExpenseCents) * 1000) / 10 : 0,
+      }));
+
     let filteredExpenseCents = 0;
     filteredTxs.forEach((t) => {
       if ((t.tx_type || "expense") === "expense") filteredExpenseCents += Number(t.amount_cents) || 0;
@@ -656,6 +680,7 @@
       members,
       balances,
       settlements,
+      category_breakdown: categoryBreakdown,
       daily_report: dailyReport,
       transactions: filteredTxs,
       join_requests: joinRequests !== undefined ? joinRequests : (baseSnap.join_requests || []),
@@ -664,6 +689,9 @@
         total_expense: totalExpenseCents / 100,
         filtered_expense_cents: filteredExpenseCents,
         filtered_expense: filteredExpenseCents / 100,
+        current_month: currentMonth,
+        current_month_spend_cents: currentMonthSpendCents,
+        current_month_spend: currentMonthSpendCents / 100,
         transaction_count: allTxs.length,
         filtered_count: filteredTxs.length,
         member_count: members.length,
@@ -781,6 +809,36 @@
     }
   }
 
+  const ROOM_VIEW_PANES = {
+    entry: "roomEntryPane",
+    report: "roomReportPane",
+    categories: "roomCategoriesPane",
+    budget: "roomBudgetPane",
+    notepad: "roomNotepadPane",
+    squad: "roomSquadPane",
+    approvals: "roomApprovalsPane",
+  };
+
+  function closeRoomMenu() {
+    const dropdown = $("roomMenuDropdown");
+    const btn = $("roomMenuBtn");
+    if (dropdown) dropdown.classList.add("hidden");
+    if (btn) btn.setAttribute("aria-expanded", "false");
+  }
+
+  function setRoomTab(view) {
+    const target = ROOM_VIEW_PANES[view] ? view : "entry";
+    Object.entries(ROOM_VIEW_PANES).forEach(([key, paneId]) => {
+      const el = $(paneId);
+      if (el) el.classList.toggle("hidden", key !== target);
+    });
+    document.querySelectorAll("#roomMenuDropdown [data-room-view]").forEach((item) => {
+      item.classList.toggle("active", item.dataset.roomView === target);
+    });
+    closeRoomMenu();
+    window.scrollTo(0, 0);
+  }
+
   // Enter / Leave Room
   function activateRoomView(snap) {
     stopApprovalPolling();
@@ -821,6 +879,7 @@
     $("lobbyView").classList.add("hidden");
     $("approvalGateView").classList.add("hidden");
     $("roomView").classList.remove("hidden");
+    setRoomTab("entry");
     $("txDate").value = todayIso();
     $("todayLabel").textContent = `Today: ${todayIso()}`;
 
@@ -925,6 +984,7 @@
 
   function leaveRoom() {
     document.documentElement.classList.remove("boot-to-room");
+    closeRoomMenu();
     stopApprovalPolling();
     gateRoomCode = null;
     localStorage.removeItem("squadroom_last_room");
@@ -1132,6 +1192,17 @@
       }
       const who = note.notepad_updated_by || "A roommate";
       showToast(`${who} updated the room notepad.`, "info");
+    } else if (event === "budget_updated" && payload.budget) {
+      const b = payload.budget;
+      if (consumeLocalEvent(`budget_updated:${b.monthly_budget_cents}`)) {
+        return;
+      }
+      showToast(
+        b.monthly_budget_cents > 0
+          ? `Monthly budget updated to ${formatMoney(b.monthly_budget, currency)}`
+          : "Monthly budget cleared.",
+        "info"
+      );
     } else if (event === "presence_changed" && payload.player) {
       if (payload.status === "joined") {
         pushActivity(`${payload.player} is now online in the room.`);
@@ -1262,6 +1333,119 @@
 
     // Daily Report
     renderDailyReport(daily_report, currency);
+
+    // Spend by Category & Monthly Budget
+    renderCategoryBreakdown(snap.category_breakdown || [], summary.total_expense, currency);
+    renderMonthlyBudget(room, summary, currency);
+  }
+
+  function renderCategoryBreakdown(breakdown, totalExpense, currency) {
+    const listEl = $("categoryBreakdownList");
+    const totalEl = $("catTotalSpendLabel");
+    if (totalEl) {
+      totalEl.textContent = `${formatMoney(totalExpense, currency)} total`;
+    }
+    if (!listEl) return;
+    if (!breakdown.length) {
+      listEl.innerHTML = `<p class="muted-text">No expenses recorded yet. Log an expense to see category breakdown.</p>`;
+      return;
+    }
+
+    listEl.innerHTML = breakdown
+      .map((item) => {
+        const catSlug = String(item.category || "general").toLowerCase().replace(/[^a-z0-9]/g, "");
+        const pct = Math.min(100, Math.max(0, Number(item.percent) || 0));
+        return `
+          <button type="button" class="cat-bar-item" data-category="${escapeHtml(item.category)}">
+            <div class="cat-bar-head">
+              <div class="cat-bar-left">
+                <span class="cat-badge cat-${escapeHtml(catSlug)}">${escapeHtml(item.category)}</span>
+                <span class="cat-bar-count">${item.tx_count} ${item.tx_count === 1 ? "entry" : "entries"} • ${pct.toFixed(1)}%</span>
+              </div>
+              <span class="cat-bar-right">${formatMoney(item.amount, currency)}</span>
+            </div>
+            <div class="cat-bar-track">
+              <div class="cat-bar-fill" style="width:${pct}%"></div>
+            </div>
+          </button>`;
+      })
+      .join("");
+
+    listEl.querySelectorAll(".cat-bar-item").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const cat = btn.dataset.category || "";
+        state.filters = { month: "", date_from: "", date_to: "", member_id: "", category: cat };
+        if ($("filterMonth")) $("filterMonth").value = "";
+        if ($("filterFrom")) $("filterFrom").value = "";
+        if ($("filterTo")) $("filterTo").value = "";
+        if ($("filterMember")) $("filterMember").value = "";
+        if ($("filterCategory")) $("filterCategory").value = cat;
+        if (!applyLocalFiltersNow()) {
+          await refreshRoomSnapshot().catch(() => {});
+        }
+        setRoomTab("report");
+      });
+    });
+  }
+
+  function renderMonthlyBudget(room, summary, currency) {
+    const budgetCents = Number(room?.monthly_budget_cents || 0);
+    const spentCents = Number(summary?.current_month_spend_cents || 0);
+    const monthLabel = $("budgetMonthLabel");
+    const targetEl = $("budgetTargetVal");
+    const spentEl = $("budgetSpentVal");
+    const remainingEl = $("budgetRemainingVal");
+    const progressWrap = $("budgetProgressWrap");
+    const progressBar = $("budgetProgressBar");
+    const progressText = $("budgetProgressText");
+    const inputEl = $("budgetAmountInput");
+    const clearBtn = $("clearBudgetBtn");
+
+    if (monthLabel && summary?.current_month) {
+      monthLabel.textContent = summary.current_month;
+    }
+    if (spentEl) {
+      spentEl.textContent = formatMoney(spentCents / 100, currency);
+    }
+    if (clearBtn) {
+      clearBtn.classList.toggle("hidden", budgetCents <= 0);
+    }
+    if (inputEl && document.activeElement !== inputEl) {
+      inputEl.value = budgetCents > 0 ? (budgetCents / 100).toFixed(2) : "";
+    }
+
+    if (budgetCents <= 0) {
+      if (targetEl) targetEl.textContent = "Not Set";
+      if (remainingEl) {
+        remainingEl.textContent = "—";
+        remainingEl.className = "kpi-value";
+      }
+      if (progressWrap) progressWrap.classList.add("hidden");
+      return;
+    }
+
+    if (targetEl) {
+      targetEl.textContent = formatMoney(budgetCents / 100, currency);
+    }
+    const diffCents = budgetCents - spentCents;
+    const pct = (spentCents / budgetCents) * 100;
+    if (remainingEl) {
+      remainingEl.textContent =
+        diffCents >= 0
+          ? formatMoney(diffCents / 100, currency)
+          : `-${formatMoney(Math.abs(diffCents) / 100, currency)}`;
+      remainingEl.className = `kpi-value ${diffCents >= 0 ? "net-pos" : "net-neg"}`;
+    }
+    if (progressWrap && progressBar && progressText) {
+      progressWrap.classList.remove("hidden");
+      progressBar.style.width = `${Math.min(100, Math.max(0, pct))}%`;
+      progressBar.classList.toggle("is-over", pct >= 100);
+      progressBar.classList.toggle("is-warn", pct >= 80 && pct < 100);
+      progressText.textContent =
+        diffCents >= 0
+          ? `${pct.toFixed(1)}% of monthly budget used`
+          : `${pct.toFixed(1)}% used — over budget by ${formatMoney(Math.abs(diffCents) / 100, currency)}`;
+    }
   }
 
   function getSelectedSplitMemberIds(members, selectedSetOverride = state.splitMemberIds) {
@@ -1551,9 +1735,24 @@
   function renderJoinRequests(requests) {
     const card = $("adminRequestsCard");
     const listEl = $("joinRequestsList");
+    const menuBtn = $("menuApprovalsBtn");
+    const badgeOuter = $("menuApprovalsBadge");
+    const badgeInner = $("menuApprovalsInnerBadge");
+    const showApprovals = Boolean(state.isOwner && requests && requests.length);
+    const pendingCount = state.isOwner
+      ? (requests || []).filter((r) => r.status === "pending").length
+      : 0;
+
+    if (menuBtn) menuBtn.classList.toggle("hidden", !showApprovals);
+    [badgeOuter, badgeInner].forEach((b) => {
+      if (!b) return;
+      b.textContent = String(pendingCount);
+      b.classList.toggle("hidden", pendingCount === 0);
+    });
+
     if (!card || !listEl) return;
 
-    if (!state.isOwner || !requests.length) {
+    if (!showApprovals) {
       card.classList.add("hidden");
       listEl.innerHTML = "";
       return;
@@ -2079,6 +2278,7 @@
     });
 
     $("exportCsvBtn").addEventListener("click", async () => {
+      closeRoomMenu();
       if (!state.roomCode) return;
       const code = state.roomCode;
       const url = `/api/rooms/${encodeURIComponent(code)}/export.csv${buildFilterQuery()}`;
@@ -2106,6 +2306,84 @@
         showToast(err.message || "Could not export CSV.", "error");
       }
     });
+
+    if ($("roomMenuBtn") && $("roomMenuDropdown")) {
+      $("roomMenuBtn").addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const dropdown = $("roomMenuDropdown");
+        const willOpen = dropdown.classList.contains("hidden");
+        dropdown.classList.toggle("hidden", !willOpen);
+        $("roomMenuBtn").setAttribute("aria-expanded", String(willOpen));
+      });
+
+      document.addEventListener("click", (e) => {
+        const wrap = $("roomMenuWrap");
+        if (wrap && !wrap.contains(e.target)) {
+          closeRoomMenu();
+        }
+      });
+
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") closeRoomMenu();
+      });
+    }
+
+    document.querySelectorAll("#roomMenuDropdown [data-room-view]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        setRoomTab(btn.dataset.roomView || "entry");
+      });
+    });
+
+    document.querySelectorAll(".back-to-entry-btn").forEach((btn) => {
+      btn.addEventListener("click", () => setRoomTab("entry"));
+    });
+
+    if ($("ownerActionBtn")) {
+      $("ownerActionBtn").addEventListener("click", closeRoomMenu);
+    }
+
+    if ($("budgetForm")) {
+      const saveBudgetAmount = async (monthlyBudget) => {
+        if (!state.roomCode) return;
+        const cents = Math.round(monthlyBudget * 100);
+        markLocalEvent(`budget_updated:${cents}`);
+        try {
+          const res = await apiRequest(
+            `/api/rooms/${encodeURIComponent(state.roomCode)}/budget`,
+            {
+              method: "PUT",
+              body: JSON.stringify({ monthly_budget: monthlyBudget }),
+            }
+          );
+          if (res.snapshot) {
+            applyServerSnapshotWithFilters(res.snapshot);
+          }
+          showToast(
+            monthlyBudget > 0 ? "Monthly budget updated!" : "Monthly budget cleared.",
+            "success"
+          );
+        } catch (err) {
+          if (!handleRoomAccessRevoked(err)) showToast(err.message, "error");
+        }
+      };
+
+      $("budgetForm").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const val = parseFloat($("budgetAmountInput")?.value || "0");
+        if (Number.isNaN(val) || val < 0) {
+          showToast("Enter a valid non-negative budget.", "error");
+          return;
+        }
+        await saveBudgetAmount(val);
+      });
+
+      if ($("clearBudgetBtn")) {
+        $("clearBudgetBtn").addEventListener("click", async () => {
+          await saveBudgetAmount(0);
+        });
+      }
+    }
 
     $("addMemberForm").addEventListener("submit", async (e) => {
       e.preventDefault();

@@ -963,6 +963,96 @@ class SquadRoomAppTest(unittest.TestCase):
             403,
         )
 
+    def test_category_breakdown_and_monthly_budget_tracker(self) -> None:
+        from datetime import datetime, timezone
+
+        home = self.client.get("/")
+        self.assertEqual(home.status_code, 200)
+        self.assertIn("roomCategoriesPane", home.text)
+        self.assertIn("roomBudgetPane", home.text)
+        self.assertIn("categoryBreakdownList", home.text)
+        self.assertIn("budgetForm", home.text)
+
+        create_res = self.client.post(
+            "/api/rooms",
+            json={
+                "name": "Flat 808",
+                "members": ["Alice", "Bob"],
+                "code": "BUD808",
+                "require_approval": True,
+            },
+        )
+        self.assertEqual(create_res.status_code, 201)
+        owner_token = create_res.json()["owner_token"]
+        members = {m["name"]: m["id"] for m in create_res.json()["members"]}
+
+        # Unapproved caller cannot update budget
+        self.assertEqual(
+            self.client.put(
+                "/api/rooms/BUD808/budget",
+                headers={"X-Device-Id": "dev-stranger"},
+                json={"monthly_budget": 10000.0},
+            ).status_code,
+            403,
+        )
+
+        cur_month = datetime.now(timezone.utc).strftime("%Y-%m")
+        self.client.post(
+            "/api/rooms/BUD808/transactions",
+            headers={"X-Owner-Token": owner_token},
+            json={
+                "paid_by_member_id": members["Alice"],
+                "title": "Monthly Rent",
+                "amount": 8000.0,
+                "tx_date": f"{cur_month}-05",
+                "category": "Rent",
+            },
+        )
+        self.client.post(
+            "/api/rooms/BUD808/transactions",
+            headers={"X-Owner-Token": owner_token},
+            json={
+                "paid_by_member_id": members["Bob"],
+                "title": "Vegetables",
+                "amount": 2000.0,
+                "tx_date": f"{cur_month}-06",
+                "category": "Groceries",
+            },
+        )
+
+        with self.client.websocket_connect(
+            f"/ws/rooms/BUD808?player=Alice&owner_token={owner_token}"
+        ) as ws:
+            ws.receive_json()  # connected
+            ws.receive_json()  # presence_changed
+
+            put_res = self.client.put(
+                "/api/rooms/BUD808/budget",
+                headers={"X-Owner-Token": owner_token},
+                json={"monthly_budget": 15000.0},
+            )
+            self.assertEqual(put_res.status_code, 200)
+            snap = put_res.json()["snapshot"]
+            self.assertEqual(snap["room"]["monthly_budget_cents"], 1500000)
+            self.assertEqual(snap["summary"]["current_month_spend"], 10000.0)
+            self.assertEqual(
+                [(c["category"], c["amount"], c["percent"]) for c in snap["category_breakdown"]],
+                [("Rent", 8000.0, 80.0), ("Groceries", 2000.0, 20.0)],
+            )
+
+            ws_msg = ws.receive_json()
+            self.assertEqual(ws_msg["event"], "budget_updated")
+            self.assertEqual(ws_msg["payload"]["budget"]["monthly_budget"], 15000.0)
+
+        # Clear budget back to 0
+        clear_res = self.client.put(
+            "/api/rooms/BUD808/budget",
+            headers={"X-Owner-Token": owner_token},
+            json={"monthly_budget": 0},
+        )
+        self.assertEqual(clear_res.status_code, 200)
+        self.assertEqual(clear_res.json()["snapshot"]["room"]["monthly_budget_cents"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

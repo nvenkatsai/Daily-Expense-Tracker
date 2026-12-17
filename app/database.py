@@ -591,9 +591,32 @@ def init_db() -> None:
                     REFERENCES members(id) ON DELETE CASCADE
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
             """,
+            """
+            CREATE TABLE IF NOT EXISTS personal_entries (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                room_code VARCHAR(16) NOT NULL,
+                owner_key VARCHAR(80) NOT NULL,
+                friend_name VARCHAR(60) NOT NULL,
+                direction VARCHAR(16) NOT NULL DEFAULT 'gave',
+                title VARCHAR(120) NOT NULL,
+                amount_cents BIGINT NOT NULL,
+                entry_date VARCHAR(16) NOT NULL,
+                created_at VARCHAR(40) NOT NULL,
+                INDEX idx_personal_room_owner (room_code, owner_key, entry_date, id),
+                CONSTRAINT fk_personal_room FOREIGN KEY (room_code)
+                    REFERENCES rooms(code) ON DELETE CASCADE
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+            """,
         ]
 
-        expected_tables = ("rooms", "room_access", "members", "transactions", "transaction_splits")
+        expected_tables = (
+            "rooms",
+            "room_access",
+            "members",
+            "transactions",
+            "transaction_splits",
+            "personal_entries",
+        )
 
         def _apply_mysql_schema() -> None:
             with get_conn() as session:
@@ -731,10 +754,23 @@ def init_db() -> None:
                 UNIQUE(transaction_id, member_id)
             );
 
+            CREATE TABLE IF NOT EXISTS personal_entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                room_code TEXT NOT NULL REFERENCES rooms(code) ON DELETE CASCADE,
+                owner_key TEXT NOT NULL,
+                friend_name TEXT NOT NULL,
+                direction TEXT NOT NULL DEFAULT 'gave',
+                title TEXT NOT NULL,
+                amount_cents INTEGER NOT NULL CHECK(amount_cents > 0),
+                entry_date TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_members_room ON members(room_code);
             CREATE INDEX IF NOT EXISTS idx_tx_room_date ON transactions(room_code, tx_date DESC, id DESC);
             CREATE INDEX IF NOT EXISTS idx_splits_tx ON transaction_splits(transaction_id);
             CREATE INDEX IF NOT EXISTS idx_access_room ON room_access(room_code, status);
+            CREATE INDEX IF NOT EXISTS idx_personal_room_owner ON personal_entries(room_code, owner_key, entry_date DESC, id DESC);
             """
         )
         sqlite_cols = {
@@ -1649,3 +1685,157 @@ def delete_transaction(room_code: str, tx_id: int) -> dict[str, Any]:
     with get_conn() as conn:
         conn.execute("DELETE FROM transactions WHERE id = ? AND room_code = ?", (tx_id, code))
     return existing
+
+
+def list_personal_entries(room_code: str, owner_key: str) -> dict[str, Any]:
+    """List out-of-room personal entries and per-friend net balances for a single caller."""
+    code = room_code.strip().upper()
+    clean_key = owner_key.strip()[:80]
+    if not clean_key:
+        raise ValueError("Device ID is required for personal entries.")
+
+    with get_conn() as conn:
+        room = conn.execute("SELECT currency FROM rooms WHERE code = ?", (code,)).fetchone()
+        if not room:
+            raise LookupError(f"Room '{code}' not found.")
+        currency = str(room["currency"] or "₹")
+
+        rows = conn.execute(
+            """
+            SELECT id, room_code, friend_name, direction, title, amount_cents, entry_date, created_at
+            FROM personal_entries
+            WHERE room_code = ? AND owner_key = ?
+            ORDER BY entry_date DESC, id DESC
+            """,
+            (code, clean_key),
+        ).fetchall()
+
+    entries: list[dict[str, Any]] = []
+    friend_map: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        amt_cents = int(r["amount_cents"])
+        direction = str(r["direction"] or "gave")
+        fname = str(r["friend_name"]).strip()
+        fkey = fname.lower()
+        entries.append(
+            {
+                "id": int(r["id"]),
+                "room_code": r["room_code"],
+                "friend_name": fname,
+                "direction": direction,
+                "title": r["title"],
+                "amount_cents": amt_cents,
+                "amount": round(amt_cents / 100, 2),
+                "entry_date": r["entry_date"],
+                "created_at": r["created_at"],
+            }
+        )
+        if fkey not in friend_map:
+            friend_map[fkey] = {"friend_name": fname, "net_cents": 0}
+        if direction == "gave":
+            friend_map[fkey]["net_cents"] += amt_cents
+        else:
+            friend_map[fkey]["net_cents"] -= amt_cents
+
+    friend_balances = [
+        {
+            "friend_name": info["friend_name"],
+            "net_cents": info["net_cents"],
+            "net_amount": round(info["net_cents"] / 100, 2),
+        }
+        for info in sorted(
+            friend_map.values(),
+            key=lambda x: (-abs(x["net_cents"]), x["friend_name"].lower()),
+        )
+    ]
+
+    receivable_cents = sum(b["net_cents"] for b in friend_balances if b["net_cents"] > 0)
+    payable_cents = sum(-b["net_cents"] for b in friend_balances if b["net_cents"] < 0)
+    net_cents = receivable_cents - payable_cents
+
+    return {
+        "currency": currency,
+        "entries": entries,
+        "friend_balances": friend_balances,
+        "summary": {
+            "receivable_cents": receivable_cents,
+            "receivable": round(receivable_cents / 100, 2),
+            "payable_cents": payable_cents,
+            "payable": round(payable_cents / 100, 2),
+            "net_cents": net_cents,
+            "net": round(net_cents / 100, 2),
+            "count": len(entries),
+        },
+    }
+
+
+def create_personal_entry(
+    room_code: str,
+    owner_key: str,
+    friend_name: str,
+    direction: str,
+    title: str,
+    amount_cents: int,
+    entry_date: str,
+) -> dict[str, Any]:
+    """Create an out-of-room personal entry (completely isolated from shared flat splits)."""
+    code = room_code.strip().upper()
+    clean_key = owner_key.strip()[:80]
+    clean_friend = friend_name.strip()[:60]
+    clean_title = title.strip()[:120] or "Personal payment"
+    clean_date = entry_date.strip()
+    if not clean_key:
+        raise ValueError("Device ID is required for personal entries.")
+    if not clean_friend:
+        raise ValueError("Friend name cannot be empty.")
+    if direction not in ("gave", "received"):
+        raise ValueError("Direction must be 'gave' or 'received'.")
+    if amount_cents <= 0:
+        raise ValueError("Amount must be greater than zero.")
+
+    now = utc_now_iso()
+    with get_conn() as conn:
+        room = conn.execute("SELECT 1 FROM rooms WHERE code = ?", (code,)).fetchone()
+        if not room:
+            raise LookupError(f"Room '{code}' not found.")
+        cur = conn.execute(
+            """
+            INSERT INTO personal_entries (
+                room_code, owner_key, friend_name, direction, title, amount_cents, entry_date, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (code, clean_key, clean_friend, direction, clean_title, amount_cents, clean_date, now),
+        )
+        entry_id = int(cur.lastrowid)
+
+    return {
+        "id": entry_id,
+        "room_code": code,
+        "friend_name": clean_friend,
+        "direction": direction,
+        "title": clean_title,
+        "amount_cents": amount_cents,
+        "amount": round(amount_cents / 100, 2),
+        "entry_date": clean_date,
+        "created_at": now,
+    }
+
+
+def delete_personal_entry(room_code: str, owner_key: str, entry_id: int) -> dict[str, Any]:
+    """Delete a caller's out-of-room personal entry."""
+    code = room_code.strip().upper()
+    clean_key = owner_key.strip()[:80]
+    if not clean_key:
+        raise ValueError("Device ID is required for personal entries.")
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT id, room_code, friend_name, direction, title, amount_cents, entry_date FROM personal_entries WHERE id = ? AND room_code = ? AND owner_key = ?",
+            (entry_id, code, clean_key),
+        ).fetchone()
+        if not row:
+            raise LookupError("Personal entry not found.")
+        conn.execute(
+            "DELETE FROM personal_entries WHERE id = ? AND room_code = ? AND owner_key = ?",
+            (entry_id, code, clean_key),
+        )
+        return dict(row)

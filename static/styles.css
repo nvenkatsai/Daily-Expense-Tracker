@@ -1234,6 +1234,75 @@ select:focus {
   border-top: 1px solid var(--border-subtle);
 }
 
+/* Settle Confirmation & Personal Out-of-Room Entries */
+.settle-confirm-box {
+  padding: 12px 14px;
+  margin-bottom: 14px;
+  border-radius: var(--radius-md);
+  background: rgba(16, 185, 129, 0.1);
+  border: 1px solid rgba(52, 211, 153, 0.3);
+  color: var(--text-primary);
+  font-size: 0.92rem;
+  font-weight: 700;
+}
+
+.personal-note {
+  margin: -6px 0 14px;
+  font-size: 0.8rem;
+}
+
+.personal-right-col {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.personal-entries-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.personal-entry-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: rgba(9, 13, 22, 0.62);
+  border: 1px solid var(--border-subtle);
+}
+
+.personal-entry-info {
+  min-width: 0;
+}
+
+.personal-entry-title {
+  font-weight: 700;
+  font-size: 0.88rem;
+  color: var(--text-primary);
+}
+
+.personal-entry-sub {
+  font-size: 0.74rem;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+.personal-entry-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.personal-entry-amt {
+  font-family: var(--font-mono);
+  font-weight: 700;
+  font-size: 0.88rem;
+}
+
 .tab-badge {
   display: inline-flex;
   align-items: center;
@@ -1255,6 +1324,23 @@ select:focus {
   grid-template-columns: 1.1fr 0.9fr;
   gap: 22px;
   align-items: start;
+}
+
+.entry-side-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+  min-width: 0;
+}
+
+.recent-entries-list .tx-row {
+  padding: 12px 4px;
+}
+
+.recent-date-pill {
+  font-size: 0.72rem;
+  color: var(--text-muted);
+  font-weight: 600;
 }
 
 .arena-grid {

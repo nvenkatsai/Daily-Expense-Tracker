@@ -1,3 +1,4 @@
+-- Active: 1797223154734@@127.0.0.1@3306@squad_room
 # Daily Expense Tracker (DET)
 
 A real-time daily expense sharing app built with **FastAPI + WebSockets** and **MySQL / SQLite** persistence.

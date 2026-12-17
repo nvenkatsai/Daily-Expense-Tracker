@@ -83,6 +83,10 @@ class UpdateNotepadRequest(BaseModel):
     updated_by: str = Field(default="", max_length=40)
 
 
+class UpdateBudgetRequest(BaseModel):
+    monthly_budget: float = Field(..., ge=0)
+
+
 class UpdateTransactionRequest(BaseModel):
     paid_by_member_id: int
     title: str = Field(..., min_length=1, max_length=120)
@@ -716,6 +720,64 @@ async def update_notepad_endpoint(
     if snap is None:
         return {"notepad": updated}
     return {"notepad": updated, "snapshot": snap}
+
+
+@app.put("/api/rooms/{code}/budget")
+async def update_budget_endpoint(
+    code: str, req: UpdateBudgetRequest, request: Request
+) -> Any:
+    """Update the room's monthly spending budget target and broadcast to roommates."""
+    try:
+        budget_cents = (
+            0
+            if req.monthly_budget == 0
+            else int((Decimal(str(req.monthly_budget)) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+        )
+    except (InvalidOperation, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid monthly budget amount.") from exc
+
+    lite = request.headers.get("X-Lite-Response") == "1" and not manager.has_connections(code)
+
+    def _work() -> tuple[dict[str, Any] | None, dict[str, Any] | None, JSONResponse | None]:
+        room, is_owner, denied = _check_room_access(code, request)
+        if denied is not None:
+            return None, None, denied
+        updated = database.update_room_budget(code, budget_cents)
+        room_updated = dict(room)
+        room_updated["monthly_budget_cents"] = updated["monthly_budget_cents"]
+        snap = (
+            None
+            if lite
+            else settlement.build_room_snapshot(
+                code,
+                online_members=manager.online_players(code),
+                is_owner=is_owner,
+                room=room_updated,
+            )
+        )
+        return updated, snap, None
+
+    try:
+        updated, snap, denied = await asyncio.to_thread(_run_with_schema_retry, _work)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if denied is not None:
+        return denied
+    assert updated is not None
+
+    if snap is not None and manager.has_connections(code):
+        await manager.broadcast_room_update(
+            code,
+            "budget_updated",
+            {"budget": updated},
+            snapshot=_broadcast_view_of_snapshot(snap),
+        )
+    if snap is None:
+        return {"budget": updated}
+    return {"budget": updated, "snapshot": snap}
 
 
 @app.post("/api/rooms/{code}/transactions", status_code=201)

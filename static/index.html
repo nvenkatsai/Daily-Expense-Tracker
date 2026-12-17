@@ -15,7 +15,7 @@
       href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700;800&family=Space+Grotesk:wght@600;700;800&display=swap"
       rel="stylesheet" />
   </noscript>
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261217b" />
   <script>
     (() => {
       try {
@@ -270,9 +270,6 @@
       <div class="hud-right">
         <div id="ownerStatusWrap" class="owner-pill-wrap">
           <span id="ownerBadge" class="tag-pill tag-green">OWNER</span>
-          <button type="button" id="ownerActionBtn" class="icon-mini-btn" title="Copy or enter Owner Key">
-            Owner Key
-          </button>
         </div>
 
         <div id="wsStatusPill" class="ws-pill ws-connecting">
@@ -280,132 +277,137 @@
           <span id="wsStatusText">CONNECTING</span>
         </div>
 
-        <button type="button" id="exportCsvBtn" class="btn btn-secondary btn-sm">
-          <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
-            <polyline points="7 10 12 15 17 10"></polyline>
-            <line x1="12" y1="15" x2="12" y2="3"></line>
-          </svg>
-          Export CSV
-        </button>
-        <button type="button" id="leaveRoomBtn" class="btn btn-ghost btn-sm">
-          <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
-            <polyline points="16 17 21 12 16 7"></polyline>
-            <line x1="21" y1="12" x2="9" y2="12"></line>
-          </svg>
-          Switch Flat
-        </button>
+        <div id="roomMenuWrap" class="room-menu-wrap">
+          <button type="button" id="roomMenuBtn" class="btn btn-secondary btn-sm menu-toggle-btn" aria-expanded="false" aria-haspopup="true">
+            <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+              <line x1="3" y1="6" x2="21" y2="6"></line>
+              <line x1="3" y1="12" x2="21" y2="12"></line>
+              <line x1="3" y1="18" x2="21" y2="18"></line>
+            </svg>
+            <span>Menu</span>
+            <span id="menuApprovalsBadge" class="tab-badge hidden">0</span>
+          </button>
+
+          <div id="roomMenuDropdown" class="room-menu-dropdown hidden" role="menu">
+            <div class="menu-section-label">NAVIGATE</div>
+            <button type="button" class="room-menu-item active" data-room-view="entry" role="menuitem">
+              <span>Log Daily Spend &amp; Who Pays Whom</span>
+            </button>
+            <button type="button" class="room-menu-item" data-room-view="report" role="menuitem">
+              <span>Daily Report &amp; Filters</span>
+            </button>
+            <button type="button" class="room-menu-item" data-room-view="categories" role="menuitem">
+              <span>Spend by Category</span>
+            </button>
+            <button type="button" class="room-menu-item" data-room-view="budget" role="menuitem">
+              <span>Monthly Budget</span>
+            </button>
+            <button type="button" class="room-menu-item" data-room-view="notepad" role="menuitem">
+              <span>Room Notepad</span>
+            </button>
+            <button type="button" class="room-menu-item" data-room-view="squad" role="menuitem">
+              <span>Squad Roster</span>
+            </button>
+            <button type="button" id="menuApprovalsBtn" class="room-menu-item hidden" data-room-view="approvals" role="menuitem">
+              <span>Admin Approvals</span>
+              <span id="menuApprovalsInnerBadge" class="tab-badge hidden">0</span>
+            </button>
+
+            <div class="menu-divider"></div>
+            <div class="menu-section-label">ROOM ACTIONS</div>
+            <button type="button" id="ownerActionBtn" class="room-menu-item" title="Copy or enter Owner Key" role="menuitem">
+              <span>Owner Key</span>
+            </button>
+            <button type="button" id="exportCsvBtn" class="room-menu-item" role="menuitem">
+              <span>Export CSV</span>
+            </button>
+            <button type="button" id="leaveRoomBtn" class="room-menu-item menu-item-danger" role="menuitem">
+              <span>Switch Flat</span>
+            </button>
+          </div>
+        </div>
       </div>
     </header>
 
-    <!-- Main Two-Column Arena (Log Daily Spend First) -->
-    <main class="arena-grid">
-      <!-- Left Column: Drop Expense + Settlements + Live Feed -->
-      <aside class="arena-left">
-        <!-- Drop Expense Form -->
-        <section class="card tactical-card">
-          <div class="card-header-row">
-            <div>
-              <span class="tag-pill tag-amber">DROP EXPENSE</span>
-              <h2>Log Daily Spend</h2>
-            </div>
-            <span id="todayLabel" class="muted-text"></span>
+    <!-- 1st Entry Page: Only Log Daily Spend + Who Pays Whom -->
+    <main id="roomEntryPane" class="entry-two-col">
+      <!-- Drop Expense Form -->
+      <section class="card tactical-card">
+        <div class="card-header-row">
+          <div>
+            <span class="tag-pill tag-amber">DROP EXPENSE</span>
+            <h2>Log Daily Spend</h2>
+          </div>
+          <span id="todayLabel" class="muted-text"></span>
+        </div>
+
+        <form id="txForm" class="stack-form">
+          <div class="quick-presets" aria-label="Quick expense presets">
+            <button type="button" class="preset-chip" data-title="Groceries" data-cat="Groceries">Groceries</button>
+            <button type="button" class="preset-chip" data-title="Milk or curd" data-cat="Food">Milk or curd</button>
+            <button type="button" class="preset-chip" data-title="Water" data-cat="Food">Water</button>
           </div>
 
-          <form id="txForm" class="stack-form">
-            <div class="quick-presets" aria-label="Quick expense presets">
-              <button type="button" class="preset-chip" data-title="Groceries" data-cat="Groceries">Groceries</button>
-              <button type="button" class="preset-chip" data-title="Milk or curd" data-cat="Food">Milk or curd</button>
-              <button type="button" class="preset-chip" data-title="Water" data-cat="Food">Water</button>
+          <div class="two-col">
+            <div class="form-row">
+              <label for="txAmount">Amount (<span class="curr-sym">₹</span>)</label>
+              <input id="txAmount" type="number" step="0.01" min="0.01" placeholder="0.00" required
+                class="amount-input" />
             </div>
-
-            <div class="two-col">
-              <div class="form-row">
-                <label for="txAmount">Amount (<span class="curr-sym">₹</span>)</label>
-                <input id="txAmount" type="number" step="0.01" min="0.01" placeholder="0.00" required
-                  class="amount-input" />
-              </div>
-              <div class="form-row">
-                <label for="txDate">Date</label>
-                <input id="txDate" type="date" required />
-              </div>
-            </div>
-
-            <div class="two-col">
-              <div class="form-row">
-                <label for="txTitle">Description</label>
-                <input id="txTitle" type="text" placeholder="What was spent for the flat?" required maxlength="120" />
-              </div>
-              <div class="form-row">
-                <label for="txPaidBy">Paid By</label>
-                <select id="txPaidBy" required></select>
-              </div>
-            </div>
-
-            <div class="split-box" id="splitOptionsBox">
-              <div class="split-box-head">
-                <div class="split-box-title">
-                  <span>Split Among</span>
-                  <span id="splitSummaryText" class="muted-text split-summary">All equal</span>
-                </div>
-                <button type="button" id="splitSelectAllBtn" class="link-btn">Select All</button>
-              </div>
-              <div id="splitMemberChips" class="split-member-chips"></div>
-            </div>
-
-            <button type="submit" class="btn btn-primary btn-lg">
-              BROADCAST TO FLAT
-            </button>
-          </form>
-        </section>
-
-        <!-- Settlement Plan -->
-        <section class="card tactical-card">
-          <div class="card-header-row">
-            <div>
-              <span class="tag-pill tag-green">SETTLEMENT</span>
-              <h2>Who Pays Whom</h2>
+            <div class="form-row">
+              <label for="txDate">Date</label>
+              <input id="txDate" type="date" required />
             </div>
           </div>
-          <div id="settlementList" class="settlement-list"></div>
-        </section>
 
-        <!-- Room Notepad -->
-        <section class="card tactical-card">
-          <div class="card-header-row">
-            <div>
-              <span class="tag-pill tag-amber">ROOM NOTEPAD</span>
-              <h2>Needed for Room</h2>
+          <div class="two-col">
+            <div class="form-row">
+              <label for="txTitle">Description</label>
+              <input id="txTitle" type="text" placeholder="What was spent for the flat?" required maxlength="120" />
             </div>
-            <span id="notepadStatus" class="muted-text notepad-status">Saved</span>
-          </div>
-          <form id="roomNotepadForm" class="stack-form">
-            <textarea id="roomNotepadInput" class="notepad-textarea" rows="4" maxlength="2000"
-              placeholder="Write anything needed for the room (e.g. water cans, dish soap, Wi-Fi password, maid timings)..."></textarea>
-            <div class="notepad-footer">
-              <span id="notepadMeta" class="muted-text notepad-meta">0 / 2000</span>
-              <button type="submit" id="saveNotepadBtn" class="btn btn-secondary btn-sm">
-                Save Note
-              </button>
-            </div>
-          </form>
-        </section>
-
-        <!-- Admin Approvals & Roommate Access (Owner Only) -->
-        <section id="adminRequestsCard" class="card tactical-card hidden">
-          <div class="card-header-row">
-            <div>
-              <span class="tag-pill tag-amber">ADMIN APPROVALS</span>
-              <h2>Join Requests &amp; Access</h2>
+            <div class="form-row">
+              <label for="txPaidBy">Paid By</label>
+              <select id="txPaidBy" required></select>
             </div>
           </div>
-          <div id="joinRequestsList" class="requests-list"></div>
-        </section>
-      </aside>
 
-      <!-- Right Column: Daily Transaction Report -->
-      <section class="arena-right">
+          <div class="split-box" id="splitOptionsBox">
+            <div class="split-box-head">
+              <div class="split-box-title">
+                <span>Split Among</span>
+                <span id="splitSummaryText" class="muted-text split-summary">All equal</span>
+              </div>
+              <button type="button" id="splitSelectAllBtn" class="link-btn">Select All</button>
+            </div>
+            <div id="splitMemberChips" class="split-member-chips"></div>
+          </div>
+
+          <button type="submit" class="btn btn-primary btn-lg">
+            BROADCAST TO FLAT
+          </button>
+        </form>
+      </section>
+
+      <!-- Settlement Plan -->
+      <section class="card tactical-card">
+        <div class="card-header-row">
+          <div>
+            <span class="tag-pill tag-green">SETTLEMENT</span>
+            <h2>Who Pays Whom</h2>
+          </div>
+        </div>
+        <div id="settlementList" class="settlement-list"></div>
+      </section>
+    </main>
+
+    <!-- Menu Page: Daily Report & Filters -->
+    <section id="roomReportPane" class="menu-subpage hidden">
+      <div class="subpage-topbar">
+        <button type="button" class="btn btn-ghost btn-sm back-to-entry-btn">&larr; Back to Log Daily Spend</button>
+        <span class="tag-pill tag-amber">DAILY REPORT</span>
+      </div>
+
+      <div class="arena-right">
         <!-- KPI Summary -->
         <div class="kpi-strip">
           <div class="kpi-card">
@@ -480,22 +482,140 @@
             </div>
           </div>
         </section>
-      </section>
-    </main>
-
-    <!-- Squad Roster Strip -->
-    <section class="squad-section">
-      <div class="section-bar">
-        <div class="section-title">
-          <span class="tag-pill tag-amber">SQUAD ROSTER</span>
-          <span id="squadCountText" class="muted-text">0 members</span>
-        </div>
-        <form id="addMemberForm" class="inline-add compact-add">
-          <input id="addMemberInput" type="text" placeholder="Add new roommate..." maxlength="40" required />
-          <button type="submit" class="btn btn-secondary btn-sm">+ Add Person</button>
-        </form>
       </div>
-      <div id="squadRosterGrid" class="squad-grid"></div>
+    </section>
+
+    <!-- Menu Page: Room Notepad -->
+    <section id="roomNotepadPane" class="menu-subpage hidden">
+      <div class="subpage-topbar">
+        <button type="button" class="btn btn-ghost btn-sm back-to-entry-btn">&larr; Back to Log Daily Spend</button>
+        <span class="tag-pill tag-amber">ROOM NOTEPAD</span>
+      </div>
+      <section class="card tactical-card subpage-narrow">
+        <div class="card-header-row">
+          <div>
+            <span class="tag-pill tag-amber">ROOM NOTEPAD</span>
+            <h2>Needed for Room</h2>
+          </div>
+          <span id="notepadStatus" class="muted-text notepad-status">Saved</span>
+        </div>
+        <form id="roomNotepadForm" class="stack-form">
+          <textarea id="roomNotepadInput" class="notepad-textarea" rows="5" maxlength="2000"
+            placeholder="Write anything needed for the room (e.g. water cans, dish soap, Wi-Fi password, maid timings)..."></textarea>
+          <div class="notepad-footer">
+            <span id="notepadMeta" class="muted-text notepad-meta">0 / 2000</span>
+            <button type="submit" id="saveNotepadBtn" class="btn btn-secondary btn-sm">
+              Save Note
+            </button>
+          </div>
+        </form>
+      </section>
+    </section>
+
+    <!-- Menu Page: Squad Roster -->
+    <section id="roomSquadPane" class="menu-subpage hidden">
+      <div class="subpage-topbar">
+        <button type="button" class="btn btn-ghost btn-sm back-to-entry-btn">&larr; Back to Log Daily Spend</button>
+        <span class="tag-pill tag-amber">SQUAD ROSTER</span>
+      </div>
+      <section class="squad-section">
+        <div class="section-bar">
+          <div class="section-title">
+            <span class="tag-pill tag-amber">SQUAD ROSTER</span>
+            <span id="squadCountText" class="muted-text">0 members</span>
+          </div>
+          <form id="addMemberForm" class="inline-add compact-add">
+            <input id="addMemberInput" type="text" placeholder="Add new roommate..." maxlength="40" required />
+            <button type="submit" class="btn btn-secondary btn-sm">+ Add Person</button>
+          </form>
+        </div>
+        <div id="squadRosterGrid" class="squad-grid"></div>
+      </section>
+    </section>
+
+    <!-- Menu Page: Spend by Category -->
+    <section id="roomCategoriesPane" class="menu-subpage hidden">
+      <div class="subpage-topbar">
+        <button type="button" class="btn btn-ghost btn-sm back-to-entry-btn">&larr; Back to Log Daily Spend</button>
+        <span class="tag-pill tag-amber">CATEGORY BREAKDOWN</span>
+      </div>
+      <section class="card tactical-card subpage-narrow">
+        <div class="card-header-row">
+          <div>
+            <span class="tag-pill tag-amber">ANALYTICS</span>
+            <h2>Spend by Category</h2>
+          </div>
+          <strong id="catTotalSpendLabel" class="muted-text">₹0.00 total</strong>
+        </div>
+        <div id="categoryBreakdownList" class="category-breakdown-list"></div>
+      </section>
+    </section>
+
+    <!-- Menu Page: Monthly Budget -->
+    <section id="roomBudgetPane" class="menu-subpage hidden">
+      <div class="subpage-topbar">
+        <button type="button" class="btn btn-ghost btn-sm back-to-entry-btn">&larr; Back to Log Daily Spend</button>
+        <span class="tag-pill tag-green">MONTHLY BUDGET</span>
+      </div>
+      <section class="card tactical-card subpage-narrow">
+        <div class="card-header-row">
+          <div>
+            <span class="tag-pill tag-green">BUDGET TRACKER</span>
+            <h2>Monthly Flat Budget</h2>
+          </div>
+          <span id="budgetMonthLabel" class="muted-text">This Month</span>
+        </div>
+
+        <div class="kpi-strip budget-kpis">
+          <div class="kpi-card">
+            <span class="kpi-label">MONTHLY TARGET</span>
+            <strong id="budgetTargetVal" class="kpi-value">Not Set</strong>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">SPENT THIS MONTH</span>
+            <strong id="budgetSpentVal" class="kpi-value">₹0.00</strong>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">REMAINING</span>
+            <strong id="budgetRemainingVal" class="kpi-value">—</strong>
+          </div>
+        </div>
+
+        <div id="budgetProgressWrap" class="budget-progress-wrap hidden">
+          <div class="budget-progress-track">
+            <div id="budgetProgressBar" class="budget-progress-bar" style="width:0%"></div>
+          </div>
+          <div id="budgetProgressText" class="muted-text budget-progress-text">0% used</div>
+        </div>
+
+        <form id="budgetForm" class="stack-form budget-form">
+          <div class="form-row">
+            <label for="budgetAmountInput">Set Monthly Budget (<span class="curr-sym">₹</span>)</label>
+            <div class="inline-add">
+              <input id="budgetAmountInput" type="number" step="0.01" min="0" placeholder="e.g. 15000" required />
+              <button type="submit" id="saveBudgetBtn" class="btn btn-primary btn-sm">Save Budget</button>
+              <button type="button" id="clearBudgetBtn" class="btn btn-ghost btn-sm hidden">Clear</button>
+            </div>
+          </div>
+        </form>
+      </section>
+    </section>
+
+    <!-- Menu Page: Admin Approvals -->
+    <section id="roomApprovalsPane" class="menu-subpage hidden">
+      <div class="subpage-topbar">
+        <button type="button" class="btn btn-ghost btn-sm back-to-entry-btn">&larr; Back to Log Daily Spend</button>
+        <span class="tag-pill tag-amber">ADMIN APPROVALS</span>
+      </div>
+      <section id="adminRequestsCard" class="card tactical-card subpage-narrow hidden">
+        <div class="card-header-row">
+          <div>
+            <span class="tag-pill tag-amber">ADMIN APPROVALS</span>
+            <h2>Join Requests &amp; Access</h2>
+          </div>
+        </div>
+        <div id="joinRequestsList" class="requests-list"></div>
+      </section>
     </section>
   </div>
 
@@ -559,7 +679,7 @@
     </section>
   </div>
 
-  <script src="/static/app.js" defer></script>
+  <script src="/static/app.js?v=20261217b" defer></script>
 </body>
 
 </html>

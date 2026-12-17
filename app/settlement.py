@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
+from datetime import datetime, timezone
 from typing import Any
 
 from app import database
@@ -265,6 +266,31 @@ def build_room_snapshot(
         if t.get("tx_type", "expense") == "expense"
     )
 
+    cat_totals: dict[str, int] = defaultdict(int)
+    cat_counts: dict[str, int] = defaultdict(int)
+    current_month = datetime.now(timezone.utc).strftime("%Y-%m")
+    current_month_spend_cents = 0
+    for t in all_transactions:
+        if t.get("tx_type", "expense") != "expense":
+            continue
+        amt = int(t["amount_cents"])
+        cat_name = str(t.get("category") or "General").strip() or "General"
+        cat_totals[cat_name] += amt
+        cat_counts[cat_name] += 1
+        if str(t.get("tx_date", "")).startswith(f"{current_month}-"):
+            current_month_spend_cents += amt
+
+    category_breakdown = [
+        {
+            "category": cat,
+            "amount_cents": cents,
+            "amount": round(cents / 100, 2),
+            "tx_count": cat_counts[cat],
+            "percent": round((cents / total_expense_cents) * 100, 1) if total_expense_cents > 0 else 0.0,
+        }
+        for cat, cents in sorted(cat_totals.items(), key=lambda kv: (-kv[1], kv[0].lower()))
+    ]
+
     return {
         "room": room_out,
         "members": members,
@@ -278,12 +304,16 @@ def build_room_snapshot(
             "total_expense": round(total_expense_cents / 100, 2),
             "filtered_expense_cents": filtered_expense_cents,
             "filtered_expense": round(filtered_expense_cents / 100, 2),
+            "current_month": current_month,
+            "current_month_spend_cents": current_month_spend_cents,
+            "current_month_spend": round(current_month_spend_cents / 100, 2),
             "transaction_count": len(all_transactions),
             "filtered_count": len(filtered_transactions),
             "member_count": len(members),
         },
         "balances": balances,
         "settlements": settlements,
+        "category_breakdown": category_breakdown,
         "daily_report": daily_report,
         "transactions": filtered_transactions,
         "join_requests": (
